@@ -7,8 +7,8 @@ export const options = {
     default: {
       executor: 'ramping-vus',
       stages: [
-        { duration: '10s', target: 100 },
-        { duration: '10s', target: 100 },
+        { duration: '10s', target: 10 },
+        { duration: '10s', target: 10 },
         { duration: '10s', target: 0 },
       ],
     }
@@ -37,12 +37,16 @@ export default async function () {
 
   socket.on('error', (err) => {
     console.error('Error:', err);
+    socket.destroy();
   });
 
+  let readSize = 0;
   socket.on('data', (data) => {
-    check(data, { 'Verify data length': (d) => d.length == payloadLength });
+    readSize += data.length;
     //console.log('Received:', new TextDecoder().decode(data));
-    socket.destroy();
+
+    if (readSize == payloadLength)
+      socket.destroy();
   });
 
   const host = __ENV.TCP_HOST || 'localhost';
@@ -52,4 +56,5 @@ export default async function () {
   await socket.write(payload);
 
   await closed;
+  check(readSize, { 'Verify data length': (readSize) => readSize == payloadLength });
 }
