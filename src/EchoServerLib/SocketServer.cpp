@@ -60,15 +60,22 @@ bool SocketServer::AcceptClient()
 		return false;
 	}
 
-	_clients.try_emplace(clientFd, _logger, clientFd);
+	{
+		std::unique_lock lock(_clientMutex);
+		_clients.try_emplace(clientFd, _logger, clientFd);
+	}
 	return true;
 }
 
+// TODO: Should each thead do it's own polling with less shared queues?
 void SocketServer::ThreadFunc()
 {
 	while (!_stopToken.stop_requested())
 	{
+		// TODO: Clean this up as there's duplicate information and ugly pointer usage
 		int clientFd = -1;
+		SocketClient* mappedClient = nullptr;
+
 		{
 			std::unique_lock lock(_clientMutex);
 
@@ -83,22 +90,30 @@ void SocketServer::ThreadFunc()
 
 			clientFd = _clientsWithPendingReads.extract(std::begin(_clientsWithPendingReads)).value();
 			_clientsInProgress.emplace(clientFd);
+
+			// This is read only so could be shared, but probably not worth changing locks
+			auto mappedClientNode = _clients.find(clientFd);
+			if (mappedClientNode != _clients.end())
+				mappedClient = &mappedClientNode->second;
 		}
 
-		auto mappedClient = _clients.find(clientFd);
-		if (mappedClient != _clients.end())
+		if (mappedClient)
 		{
-			switch (mappedClient->second.ReadNonBlockingAndWriteBlocking())
+			auto clientActionResult = mappedClient->ReadNonBlockingAndWriteBlocking();
+			switch (clientActionResult)
 			{
 			case SocketClient::WouldBlock:
 			case SocketClient::Failed:
 				break;
 			case SocketClient::Eof:
+				std::unique_lock lock(_clientMutex);
 				_clients.erase(clientFd);
 				break;
 			}
 		}
 
+		// TODO: thid should be able to be in the above if statement, but that currently causes issues,
+		// suggesting even larger logic issues.
 		{
 			std::unique_lock lock(_clientMutex);
 			auto inProgressNode = _clientsInProgress.extract(clientFd);
