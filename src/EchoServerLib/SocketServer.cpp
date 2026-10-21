@@ -1,6 +1,8 @@
+#include "EchoServer/SocketClient.hpp"
 #include <EchoServer/Logger.hpp>
 #include <EchoServer/SocketServer.hpp>
 #include <netinet/in.h>
+#include <sys/epoll.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -15,14 +17,6 @@ SocketServer::~SocketServer()
 {
 	// Allow all the threads to stop
 	// TODO: writes are still blocking, so if a client doesn't read we'll still wait...
-	{
-		std::unique_lock lock(_clientMutex);
-
-		_clientsToRequeue.clear();
-		_clientsWithPendingReads.clear();
-		_clientCondition.notify_all();
-	}
-
 	for (size_t i = 0; i < MAX_WORKER_THREADS; i++)
 	{
 		_clientWorkers[i].join();
@@ -39,6 +33,18 @@ SocketServer::~SocketServer()
 			_logger->PrintInfo("Socket closed\n");
 		}
 	}
+
+	if (_epollFd != -1)
+	{
+		if (::close(_epollFd) == -1)
+		{
+			_logger->PrintError("Could not close epoll fd\n");
+		}
+		else
+		{
+			_logger->PrintInfo("Epoll fd closed\n");
+		}
+	}
 }
 
 bool SocketServer::AcceptClient()
@@ -51,7 +57,7 @@ bool SocketServer::AcceptClient()
 	}
 
 	epoll_event epollEvent{};
-	epollEvent.events = EPOLLIN | EPOLLET;
+	epollEvent.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
 	epollEvent.data.fd = clientFd;
 	if (epoll_ctl(_epollFd, EPOLL_CTL_ADD, clientFd, &epollEvent) == -1)
 	{
@@ -60,10 +66,6 @@ bool SocketServer::AcceptClient()
 		return false;
 	}
 
-	{
-		std::unique_lock lock(_clientMutex);
-		_clients.try_emplace(clientFd, _logger, clientFd);
-	}
 	return true;
 }
 
@@ -72,64 +74,14 @@ void SocketServer::ThreadFunc()
 {
 	while (!_stopToken.stop_requested())
 	{
-		// TODO: Clean this up as there's duplicate information and ugly pointer usage
-		int clientFd = -1;
-		SocketClient* mappedClient = nullptr;
-
-		{
-			std::unique_lock lock(_clientMutex);
-
-			if (_clientsWithPendingReads.empty())
-			{
-				_clientCondition.wait(lock,
-				                      [&] { return !_clientsWithPendingReads.empty() || _stopToken.stop_requested(); });
-
-				if (_stopToken.stop_requested())
-					return;
-			}
-
-			clientFd = _clientsWithPendingReads.extract(std::begin(_clientsWithPendingReads)).value();
-			_clientsInProgress.emplace(clientFd);
-
-			// This is read only so could be shared, but probably not worth changing locks
-			auto mappedClientNode = _clients.find(clientFd);
-			if (mappedClientNode != _clients.end())
-				mappedClient = &mappedClientNode->second;
-		}
-
-		if (mappedClient)
-		{
-			auto clientActionResult = mappedClient->ReadNonBlockingAndWriteBlocking();
-			switch (clientActionResult)
-			{
-			case SocketClient::WouldBlock:
-			case SocketClient::Failed:
-				break;
-			case SocketClient::Eof:
-				std::unique_lock lock(_clientMutex);
-				_clients.erase(clientFd);
-				break;
-			}
-		}
-
-		// TODO: thid should be able to be in the above if statement, but that currently causes issues,
-		// suggesting even larger logic issues.
-		{
-			std::unique_lock lock(_clientMutex);
-			auto inProgressNode = _clientsInProgress.extract(clientFd);
-			auto requeueNode = _clientsToRequeue.extract(clientFd);
-			if (!requeueNode.empty())
-			{
-				// TODO: just handle it ourself, skipping taking the lock again?
-				_clientsWithPendingReads.emplace(clientFd);
-			}
-		}
+		LoopIteration();
 	}
 }
 
 bool SocketServer::LoopIteration()
 {
-	int numPolledEvents = epoll_wait(_epollFd, _epollEvents, MAX_EPOLL_EVENTS, -1);
+	epoll_event localEpollEvents[MAX_EPOLL_EVENTS];
+	int numPolledEvents = epoll_wait(_epollFd, localEpollEvents, MAX_EPOLL_EVENTS, 1000);
 	if (numPolledEvents == -1)
 	{
 		_logger->PrintError("Failed while waiting on polling mechanism\n");
@@ -138,23 +90,48 @@ bool SocketServer::LoopIteration()
 
 	for (int i = 0; i < numPolledEvents; i++)
 	{
-		if (_epollEvents[i].data.fd == _socketFd)
+		if (localEpollEvents[i].data.fd == _socketFd)
 		{
 			[[maybe_unused]] bool result = AcceptClient();
+
+			epoll_event epollEvent{};
+			epollEvent.events = EPOLLIN | EPOLLONESHOT;
+			epollEvent.data.fd = _socketFd;
+			if (epoll_ctl(_epollFd, EPOLL_CTL_MOD, _socketFd, &epollEvent) == -1)
+			{
+				_logger->PrintError("Could not rearm listening socket\n");
+			}
 		}
 		else
 		{
-			const int clientFd = _epollEvents[i].data.fd;
-			std::unique_lock lock(_clientMutex);
+			const int clientFd = localEpollEvents[i].data.fd;
+			SocketClient client { _logger, clientFd };
 
-			if (_clientsInProgress.contains(clientFd))
+			auto clientActionResult = client.ReadNonBlockingAndWriteBlocking();
+			switch (clientActionResult)
 			{
-				_clientsToRequeue.emplace(clientFd);
-			}
-			else
-			{
-				_clientsWithPendingReads.emplace(clientFd);
-				_clientCondition.notify_one();
+			case SocketClient::Eof:
+				{
+					if (::close(clientFd) == -1)
+					{
+						_logger->PrintError("Could not close client\n");
+					}
+					break;
+				}
+			case SocketClient::WouldBlock:
+			case SocketClient::Failed:
+			default:
+				{
+					epoll_event epollEvent{};
+					epollEvent.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
+					epollEvent.data.fd = clientFd;
+					if (epoll_ctl(_epollFd, EPOLL_CTL_MOD, clientFd, &epollEvent) == -1)
+					{
+						_logger->PrintError("Could not rearm client\n");
+					}
+
+					break;
+				}
 			}
 		}
 	}
@@ -170,7 +147,7 @@ bool SocketServer::InternalInitialize(const sockaddr *socketAddress, const sockl
 		return false;
 	}
 
-	if (::listen(_socketFd, 0) == -1)
+	if (::listen(_socketFd, 4096) == -1)
 	{
 		_logger->PrintError("Could not listen on server socket\n");
 		return false;
@@ -184,7 +161,7 @@ bool SocketServer::InternalInitialize(const sockaddr *socketAddress, const sockl
 	}
 
 	epoll_event epollEvent{};
-	epollEvent.events = EPOLLIN;
+	epollEvent.events = EPOLLIN | EPOLLONESHOT;
 	epollEvent.data.fd = _socketFd;
 	if (epoll_ctl(_epollFd, EPOLL_CTL_ADD, _socketFd, &epollEvent) == -1)
 	{

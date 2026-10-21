@@ -8,13 +8,6 @@ namespace EchoServer
 SocketClient::SocketClient(std::shared_ptr<Logger> &logger, int fd) : _logger(logger), _clientFd(fd) {}
 SocketClient::~SocketClient()
 {
-	if (_clientFd != -1)
-	{
-		if (::close(_clientFd) == -1)
-		{
-			_logger->PrintError("Could not close client\n");
-		}
-	}
 }
 
 SocketClient::IoStatus SocketClient::ReadAndWriteBlocking()
@@ -57,7 +50,7 @@ SocketClient::IoStatus SocketClient::ReadNonBlockingAndWriteBlocking()
 {
 	// We always empty the buffer or error out,
 	// so no need to retain across calls
-	char buffer[1 << 20];
+	char buffer[1 << 10];
 
 	ssize_t readBytes = ::recv(_clientFd, buffer, sizeof(buffer), MSG_DONTWAIT);
 	for (; readBytes > 0; readBytes = ::recv(_clientFd, buffer, sizeof(buffer), MSG_DONTWAIT))
@@ -94,7 +87,7 @@ SocketClient::IoStatus SocketClient::ReadNonBlockingAndWriteBlocking()
 			return SocketClient::IoStatus::Failed;
 		}
 	case 0:
-		_logger->PrintInfo("EOF from client connection\n");
+		//_logger->PrintInfo("EOF from client connection\n");
 		return SocketClient::IoStatus::Eof;
 	default:
 		_logger->PrintError("Unknown error with client IO\n");
