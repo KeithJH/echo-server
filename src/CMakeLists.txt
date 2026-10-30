@@ -1,2 +1,3 @@
+add_subdirectory(EchoClient)
 add_subdirectory(EchoServerLib)
 add_subdirectory(EchoServerCli)
