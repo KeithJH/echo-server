@@ -1,41 +1,62 @@
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <netinet/in.h>
+#include <stop_token>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
-
 static constexpr auto message = std::string("Hello Mom!\n");
+std::atomic<int> num_requests{0};
 
 bool test_server_response();
-void time_server();
+void request_loop(std::stop_token);
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
 {
+	using namespace std::literals;
+
+	std::vector<std::jthread> request_threads;
+
+	for (int i = 0; i < 16; i++)
+	{
+		request_threads.emplace_back(request_loop);
+	}
+
+	auto time_begin = std::chrono::steady_clock::now();
+	num_requests.exchange(0);
+
 	while (true)
 	{
-		time_server();
+		::printf("%zu Threads\n", request_threads.size());
+		for (int i = 0; i < 15; i++)
+		{
+			std::this_thread::sleep_for(1000ms);
+
+			int number_of_runs = num_requests.exchange(0);
+			auto time_end = std::chrono::steady_clock::now();
+
+			auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(time_end - time_begin).count();
+			double rps = (number_of_runs * 1000) / static_cast<double>(time_diff);
+			::printf("RPS: %f\n", rps);
+
+			time_begin = time_end;
+		}
+		request_threads.emplace_back(request_loop);
 	}
 
 	return 0;
 }
 
-void time_server()
+void request_loop(std::stop_token stoken)
 {
-	auto time_begin = std::chrono::steady_clock::now();
-
-	const int number_of_runs = 50'000;
-	for (int i = 0; i < number_of_runs; i++)
+	while (!stoken.stop_requested())
 	{
 		test_server_response();
+		num_requests++;
 	}
-
-	auto time_end = std::chrono::steady_clock::now();
-	auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(time_end - time_begin).count();
-	double rps = (number_of_runs * 1000) / static_cast<double>(time_diff);
-
-	::printf("RPS: %f\n", rps);
 }
 
 bool test_server_response()
