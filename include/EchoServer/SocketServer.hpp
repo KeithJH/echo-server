@@ -25,7 +25,7 @@ class SocketServer
 	void ThreadFunc();
 
 	public:
-	static constexpr size_t MAX_EPOLL_EVENTS = 10;
+	static constexpr size_t MAX_EPOLL_EVENTS = 1;
 	static constexpr size_t MAX_WORKER_THREADS = 4;
 
 	protected:

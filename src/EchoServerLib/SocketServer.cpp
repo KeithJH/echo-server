@@ -69,7 +69,6 @@ bool SocketServer::AcceptClient()
 	return true;
 }
 
-// TODO: Should each thead do it's own polling with less shared queues?
 void SocketServer::ThreadFunc()
 {
 	while (!_stopToken.stop_requested())
@@ -111,6 +110,7 @@ bool SocketServer::LoopIteration()
 			switch (clientActionResult)
 			{
 			case SocketClient::Eof:
+			case SocketClient::Failed:
 				{
 					if (::close(clientFd) == -1)
 					{
@@ -119,7 +119,6 @@ bool SocketServer::LoopIteration()
 					break;
 				}
 			case SocketClient::WouldBlock:
-			case SocketClient::Failed:
 			default:
 				{
 					epoll_event epollEvent{};

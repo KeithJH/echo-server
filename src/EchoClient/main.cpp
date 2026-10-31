@@ -3,37 +3,46 @@
 #include <cstdio>
 #include <netinet/in.h>
 #include <stop_token>
-#include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
-static constexpr auto message = std::string("Hello Mom!\n");
+static constexpr std::string_view message = R"(
+A somewhat long string to pad out the payload
+A somewhat long string to pad out the payload
+A somewhat long string to pad out the payload
+A somewhat long string to pad out the payload
+A somewhat long string to pad out the payload
+A somewhat long string to pad out the payload
+)";
+
 std::atomic<int> num_requests{0};
 
-bool test_server_response();
+bool test_server_response(std::stop_token, bool );
 void request_loop(std::stop_token);
+void long_request_loop(std::stop_token);
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
 {
 	using namespace std::literals;
 
+	// Initial worker threads
 	std::vector<std::jthread> request_threads;
-
+	request_threads.emplace_back(long_request_loop);
 	for (int i = 0; i < 16; i++)
 	{
 		request_threads.emplace_back(request_loop);
 	}
 
 	auto time_begin = std::chrono::steady_clock::now();
-	num_requests.exchange(0);
+	num_requests = 0;
 
 	while (true)
 	{
 		::printf("%zu Threads\n", request_threads.size());
 		for (int i = 0; i < 15; i++)
 		{
-			std::this_thread::sleep_for(1000ms);
+			std::this_thread::sleep_for(2000ms);
 
 			int number_of_runs = num_requests.exchange(0);
 			auto time_end = std::chrono::steady_clock::now();
@@ -44,22 +53,33 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
 
 			time_begin = time_end;
 		}
-		request_threads.emplace_back(request_loop);
+
+		// Ramp up worker threads, if desired
+		//request_threads.emplace_back(request_loop);
 	}
 
 	return 0;
+}
+
+void long_request_loop(std::stop_token stoken)
+{
+	while (!stoken.stop_requested())
+	{
+		test_server_response(stoken, true);
+		num_requests++;
+	}
 }
 
 void request_loop(std::stop_token stoken)
 {
 	while (!stoken.stop_requested())
 	{
-		test_server_response();
+		test_server_response(stoken, false);
 		num_requests++;
 	}
 }
 
-bool test_server_response()
+bool test_server_response(std::stop_token stoken, bool keepAlive)
 {
 	int socketFd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (socketFd == -1)
@@ -83,43 +103,47 @@ bool test_server_response()
 		return false;
 	}
 
-	const char* messageBuffer = message.data();
-	ssize_t messageLength = message.length();
+	const char* sendBuffer = message.data();
+	constexpr ssize_t sendBufferBytes = message.length();
 	ssize_t writtenBytes{0};
 
-	while (writtenBytes < messageLength)
+	do
 	{
-		ssize_t partialWrittenBytes =
-			::send(socketFd, messageBuffer + writtenBytes, static_cast<size_t>(messageLength - writtenBytes), 0);
-		if (partialWrittenBytes <= 0)
+		while (writtenBytes < sendBufferBytes)
 		{
-			::puts("Failed to send bytes to client\n");
-			return false;
+			ssize_t partialWrittenBytes =
+				::send(socketFd, sendBuffer + writtenBytes, static_cast<size_t>(sendBufferBytes - writtenBytes), 0);
+			if (partialWrittenBytes <= 0)
+			{
+				::puts("Failed to send bytes to client\n");
+				return false;
+			}
+
+			writtenBytes += partialWrittenBytes;
 		}
 
-		writtenBytes += partialWrittenBytes;
+		char receiveBuffer[sendBufferBytes + 1];
+
+		ssize_t readBytes = 0;
+		while (readBytes < sendBufferBytes)
+		{
+			auto newBytes = ::recv(socketFd, receiveBuffer, sizeof(receiveBuffer), 0);
+
+			//buffer[newBytes+1]=0;
+			//::puts(buffer);
+
+			readBytes += newBytes;
+		}
+
+		if (readBytes != sendBufferBytes)
+		{
+			::puts("Something was wrong with the message echo'd back!\n");
+			::close(socketFd);
+			return false;
+		}
 	}
-
-	char buffer[256];
-
-	ssize_t readBytes = 0;
-	while (readBytes < messageLength)
-	{
-		auto newBytes = ::recv(socketFd, buffer, sizeof(buffer), 0);
-
-		buffer[newBytes+1]=0;
-		//::puts(buffer);
-
-		readBytes += newBytes;
-	}
+	while (keepAlive && !stoken.stop_requested());
 
 	::close(socketFd);
-
-	if (readBytes != messageLength)
-	{
-		::puts("Something was wrong with the message echo'd back!\n");
-		return false;
-	}
-
 	return true;
 }
