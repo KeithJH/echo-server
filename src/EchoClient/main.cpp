@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <stop_token>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 
@@ -18,17 +19,62 @@ A somewhat long string to pad out the payload
 
 std::atomic<int> num_requests{0};
 
+union sockaddr_union
+{
+	sockaddr_in inet_server_address;
+	sockaddr_un unix_server_address;
+};
+sockaddr_union server_address;
+int socket_domain;
+
 bool test_server_response(std::stop_token, bool );
 void request_loop(std::stop_token);
 void long_request_loop(std::stop_token);
 
-int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
+int main(int argc, char **argv)
 {
-	using namespace std::literals;
+	// Parse arguments
+	if (argc < 3)
+	{
+		::printf("Usage: echo-client <socket_type> <argument>\n");
+		::printf("echo-client inet <port>\n");
+		::printf("echo-client unix <path>\n");
+		return 1;
+	}
+
+	switch (argv[1][0])
+	{
+	case 'i':
+	case 'I':
+	{
+		socket_domain = AF_INET;
+		unsigned short port = static_cast<unsigned short>(atoi(&argv[2][0]));
+		server_address.inet_server_address.sin_family = AF_INET;
+		server_address.inet_server_address.sin_port = htons(port);
+		server_address.inet_server_address.sin_addr.s_addr = INADDR_ANY;
+		break;
+	}
+
+	case 'u':
+	case 'U':
+	{
+		socket_domain = AF_UNIX;
+		server_address.unix_server_address.sun_family = AF_UNIX;
+
+		strcpy(server_address.unix_server_address.sun_path, &argv[2][0]);
+		break;
+	}
+
+	default:
+	{
+		::printf("Unknown socket type\n");
+		return 1;
+	}
+	}
 
 	// Initial worker threads
 	std::vector<std::jthread> request_threads;
-	request_threads.emplace_back(long_request_loop);
+	//request_threads.emplace_back(long_request_loop);
 	for (int i = 0; i < 16; i++)
 	{
 		request_threads.emplace_back(request_loop);
@@ -42,6 +88,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
 		::printf("%zu Threads\n", request_threads.size());
 		for (int i = 0; i < 15; i++)
 		{
+			using namespace std::literals;
 			std::this_thread::sleep_for(2000ms);
 
 			int number_of_runs = num_requests.exchange(0);
@@ -81,22 +128,15 @@ void request_loop(std::stop_token stoken)
 
 bool test_server_response(std::stop_token stoken, bool keepAlive)
 {
-	int socketFd = ::socket(AF_INET, SOCK_STREAM, 0);
+	int socketFd = ::socket(socket_domain, SOCK_STREAM, 0);
 	if (socketFd == -1)
 	{
 		::puts("Could not create client socket\n");
 		return false;
 	}
 
-	unsigned int address = INADDR_ANY;
-	unsigned short port = 8080;
-
-	sockaddr_in serverAddress{};
-	serverAddress.sin_family = AF_INET;
-	serverAddress.sin_port = htons(port);
-	serverAddress.sin_addr.s_addr = address;
-
-	auto connectResult = ::connect(socketFd, reinterpret_cast<sockaddr *>(&serverAddress), sizeof(serverAddress));
+	int connectResult = ::connect(socketFd, reinterpret_cast<sockaddr *>(&server_address),
+							   socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
 	if (connectResult == -1)
 	{
 		::puts("Could not connect to server\n");
