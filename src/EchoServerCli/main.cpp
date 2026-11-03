@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <liburing.h>
 
 union sockaddr_union
 {
@@ -77,6 +78,16 @@ int main(int argc, char **argv)
 	}
 
 	char buffer[1 << 10];
+	io_uring ring;
+
+	// Setup io_uring
+	int result = io_uring_queue_init(16, &ring, 0);
+	if (result < 0)
+	{
+		std::puts("Could not initialize io_uring\n");
+		return result;
+	}
+
 	while (true)
 	{
 		int clientFd = ::accept(socketFd, nullptr, nullptr);
@@ -89,13 +100,54 @@ int main(int argc, char **argv)
 		ssize_t readBytes;
 		do
 		{
-			readBytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
+			auto read_sqe = io_uring_get_sqe(&ring);
+			io_uring_prep_read(read_sqe, clientFd, buffer, sizeof(buffer), 0);
+			io_uring_submit(&ring);
+
+			//readBytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
+			io_uring_cqe *read_cqe;
+			result = io_uring_wait_cqe(&ring, &read_cqe);
+			if (result < 0)
+			{
+				std::puts("Could not wait for read cqe\n");
+				return result;
+			}
+
+			readBytes = read_cqe->res;
+			io_uring_cqe_seen(&ring, read_cqe);
+
+			if (readBytes < 0)
+			{
+				std::puts("Read cqe failed\n");
+				//return result;
+				continue;
+			}
 
 			ssize_t writtenBytes{0};
 			while (writtenBytes < readBytes)
 			{
-				ssize_t partialWrittenBytes =
-					::send(clientFd, buffer + writtenBytes, static_cast<size_t>(readBytes - writtenBytes), MSG_NOSIGNAL);
+				auto write_sqe = io_uring_get_sqe(&ring);
+				io_uring_prep_write(write_sqe, clientFd, buffer + writtenBytes, static_cast<unsigned>(readBytes - writtenBytes), 0);
+				io_uring_submit(&ring);
+
+				//ssize_t partialWrittenBytes =
+					//::send(clientFd, buffer + writtenBytes, static_cast<size_t>(readBytes - writtenBytes), MSG_NOSIGNAL);
+
+				io_uring_cqe *write_cqe;
+				result = io_uring_wait_cqe(&ring, &write_cqe);
+				if (result < 0)
+				{
+					std::puts("Could not wait for write cqe\n");
+					return result;
+				}
+
+				auto partialWrittenBytes = write_cqe->res;
+				if (partialWrittenBytes < 0)
+				{
+					std::puts("Write cqe failed\n");
+					return result;
+				}
+
 				if (partialWrittenBytes <= 0)
 				{
 					std::puts("Failed to send bytes to client\n");
@@ -103,6 +155,7 @@ int main(int argc, char **argv)
 				}
 
 				writtenBytes += partialWrittenBytes;
+				io_uring_cqe_seen(&ring, write_cqe);
 			}
 		} while (readBytes > 0);
 
