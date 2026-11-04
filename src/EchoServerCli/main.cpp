@@ -90,14 +90,29 @@ int main(int argc, char **argv)
 
 	while (true)
 	{
-		int clientFd = ::accept(socketFd, nullptr, nullptr);
+		auto accept_sqe = io_uring_get_sqe(&ring);
+		io_uring_prep_accept(accept_sqe, socketFd, nullptr, nullptr, 0);
+		io_uring_submit(&ring);
+
+		io_uring_cqe *accept_cqe;
+		result = io_uring_wait_cqe(&ring, &accept_cqe);
+		io_uring_cqe_seen(&ring, accept_cqe);
+
+		if (result < 0)
+		{
+			std::puts("Could not wait for accept cqe\n");
+			return result;
+		}
+
+		//int clientFd = ::accept(socketFd, nullptr, nullptr);
+		int clientFd = accept_cqe->res;
 		if (clientFd == -1)
 		{
 			std::puts("Failed to accept a client connection\n");
 			continue;
 		}
 
-		ssize_t readBytes;
+		ssize_t readBytes{0};
 		do
 		{
 			auto read_sqe = io_uring_get_sqe(&ring);
@@ -145,7 +160,8 @@ int main(int argc, char **argv)
 				if (partialWrittenBytes < 0)
 				{
 					std::puts("Write cqe failed\n");
-					return result;
+					//return result;
+					break;
 				}
 
 				if (partialWrittenBytes <= 0)
@@ -177,6 +193,8 @@ int main(int argc, char **argv)
 	{
 		std::puts("Server socket closed\n");
 	}
+
+	io_uring_queue_exit(&ring);
 
 	return 0;
 }
