@@ -1,8 +1,11 @@
 #include <EchoServer/Logger.hpp>
 #include <EchoServer/SocketClient.hpp>
 #include <EchoServer/SocketServer.hpp>
+#include <array>
 #include <csignal>
+#include <cstddef>
 #include <cstdio>
+#include <liburing/io_uring.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -16,6 +19,34 @@ union sockaddr_union
 };
 sockaddr_union server_address;
 int socket_domain;
+
+constexpr size_t BUFFER_SIZE = 1024;
+constexpr size_t BUFFER_COUNT = 100;
+
+struct Buffer
+{
+	enum Type { None, Recv, Send };
+	Type type;
+	int client_fd;
+	int bytes_read;
+	int bytes_written;
+	std::array<std::byte, BUFFER_SIZE> buffer;
+};
+std::array<Buffer, BUFFER_COUNT> buffers;
+
+size_t get_free_buffer_index()
+{
+	for (size_t i = 0; i < buffers.size(); i++)
+	{
+		if (buffers[i].type == Buffer::Type::None)
+		{
+			return i;
+		}
+	}
+
+	std::puts("Ran out of buffers\n");
+	return BUFFER_COUNT;
+}
 
 int main(int argc, char **argv)
 {
@@ -77,112 +108,160 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	char buffer[1 << 10];
 	io_uring ring;
 
 	// Setup io_uring
-	int result = io_uring_queue_init(16, &ring, 0);
+	// TODO: queue depth
+	//int result = io_uring_queue_init(BUFFER_COUNT, &ring, IORING_SETUP_SINGLE_ISSUER|IORING_SETUP_DEFER_TASKRUN|IORING_SETUP_SUBMIT_ALL);
+	int result = io_uring_queue_init(BUFFER_COUNT, &ring, IORING_SETUP_SINGLE_ISSUER|IORING_SETUP_COOP_TASKRUN|IORING_SETUP_SUBMIT_ALL);
 	if (result < 0)
 	{
 		std::puts("Could not initialize io_uring\n");
 		return result;
 	}
 
+	// TODO: multishot and extract
+	auto accept_sqe = io_uring_get_sqe(&ring);;
+	//io_uring_prep_accept(accept_sqe, socketFd, nullptr, nullptr, 0);
+	io_uring_prep_multishot_accept(accept_sqe, socketFd, nullptr, nullptr, 0);
+	io_uring_sqe_set_data(accept_sqe, nullptr);
+	//io_uring_submit(&ring);
+
 	while (true)
 	{
-		auto accept_sqe = io_uring_get_sqe(&ring);
-		io_uring_prep_accept(accept_sqe, socketFd, nullptr, nullptr, 0);
-		io_uring_submit(&ring);
+		unsigned cqes_handled = 0;
+		io_uring_cqe *cqe;
+		unsigned cq_head;
 
-		io_uring_cqe *accept_cqe;
-		result = io_uring_wait_cqe(&ring, &accept_cqe);
-		io_uring_cqe_seen(&ring, accept_cqe);
-
-		if (result < 0)
+		int submit_wait_result = io_uring_submit_and_wait(&ring, 1);
+		if (submit_wait_result < 0)
 		{
-			std::puts("Could not wait for accept cqe\n");
-			return result;
-		}
-
-		//int clientFd = ::accept(socketFd, nullptr, nullptr);
-		int clientFd = accept_cqe->res;
-		if (clientFd == -1)
-		{
-			std::puts("Failed to accept a client connection\n");
+			std::puts("Error on submit and wait\n");
 			continue;
 		}
 
-		ssize_t readBytes{0};
-		do
+		io_uring_for_each_cqe(&ring, cq_head, cqe)
 		{
-			auto read_sqe = io_uring_get_sqe(&ring);
-			io_uring_prep_read(read_sqe, clientFd, buffer, sizeof(buffer), 0);
-			io_uring_submit(&ring);
+			void *data = io_uring_cqe_get_data(cqe);
 
-			//readBytes = ::recv(clientFd, buffer, sizeof(buffer), 0);
-			io_uring_cqe *read_cqe;
-			result = io_uring_wait_cqe(&ring, &read_cqe);
-			if (result < 0)
+			// Accept operation completed
+			if (data == nullptr)
 			{
-				std::puts("Could not wait for read cqe\n");
-				return result;
-			}
-
-			readBytes = read_cqe->res;
-			io_uring_cqe_seen(&ring, read_cqe);
-
-			if (readBytes < 0)
-			{
-				std::puts("Read cqe failed\n");
-				//return result;
-				continue;
-			}
-
-			ssize_t writtenBytes{0};
-			while (writtenBytes < readBytes)
-			{
-				auto write_sqe = io_uring_get_sqe(&ring);
-				io_uring_prep_write(write_sqe, clientFd, buffer + writtenBytes, static_cast<unsigned>(readBytes - writtenBytes), 0);
-				io_uring_submit(&ring);
-
-				//ssize_t partialWrittenBytes =
-					//::send(clientFd, buffer + writtenBytes, static_cast<size_t>(readBytes - writtenBytes), MSG_NOSIGNAL);
-
-				io_uring_cqe *write_cqe;
-				result = io_uring_wait_cqe(&ring, &write_cqe);
-				if (result < 0)
+				int client_fd = cqe->res;
+				if (client_fd == -1)
 				{
-					std::puts("Could not wait for write cqe\n");
-					return result;
+					std::puts("Failed to accept a client connection\n");
+					cqes_handled++;
+					continue;
+				}
+				
+				auto buffer_index = get_free_buffer_index();
+				if (buffer_index >= BUFFER_COUNT)
+				{
+					return 1;
 				}
 
-				auto partialWrittenBytes = write_cqe->res;
-				if (partialWrittenBytes < 0)
-				{
-					std::puts("Write cqe failed\n");
-					//return result;
-					break;
-				}
+				std::byte *buffer = buffers[buffer_index].buffer.data();
+				buffers[buffer_index].type = Buffer::Type::Recv;
+				buffers[buffer_index].client_fd = client_fd;
+				buffers[buffer_index].bytes_read = 0;
+				buffers[buffer_index].bytes_written = 0;
 
-				if (partialWrittenBytes <= 0)
-				{
-					std::puts("Failed to send bytes to client\n");
-					break;
-				}
-
-				writtenBytes += partialWrittenBytes;
-				io_uring_cqe_seen(&ring, write_cqe);
+				// TODO: verify not nullptr sqe
+				auto read_sqe = io_uring_get_sqe(&ring);
+				io_uring_sqe_set_data(read_sqe, &buffers[buffer_index]);
+				io_uring_prep_recv(read_sqe, client_fd, buffer, BUFFER_SIZE, 0);
 			}
-		} while (readBytes > 0);
+			else
+			{
+				Buffer *buffer = static_cast<Buffer *>(data);
 
-		if (::close(clientFd) == -1)
-		{
-			std::puts("Could not close client socket\n");
+				// Read operation completed
+				if (buffer->type == Buffer::Type::Recv)
+				{
+					int bytes_read = cqe->res;
+
+					// Error state
+					if (bytes_read < 0)
+					{
+						std::puts("Error reading bytes\n");
+					}
+
+					// Error or EOF
+					if (bytes_read <= 0)
+					{
+						//std::printf("Closing file %d\n", buffer->client_fd);
+						// TODO: close file, requires better handling for accept vs close
+						//auto close_sqe = io_uring_get_sqe(&ring);
+						//io_uring_prep_close(close_sqe, buffer->client_fd);
+						if (::close(buffer->client_fd) == -1)
+						{
+							std::puts("Error closing client\n");
+						}
+
+						buffer->type = Buffer::Type::None;
+						buffer->bytes_read = 0;
+						buffer->bytes_written = 0;
+						buffer->client_fd = -10;
+
+						cqes_handled++;
+						continue;
+					}
+					// Bytes are read
+					else
+					{
+						buffer->type = Buffer::Type::Send;
+						buffer->bytes_read = bytes_read;
+						buffer->bytes_written = 0;
+
+						auto write_sqe = io_uring_get_sqe(&ring);
+						io_uring_sqe_set_data(write_sqe, buffer);
+						io_uring_prep_send(write_sqe, buffer->client_fd, buffer->buffer.data(), static_cast<size_t>(bytes_read), 0);
+					}
+				}
+				// Write operation completed
+				else
+				{
+					int partial_bytes_written = cqe->res;
+
+					// Error state
+					if (partial_bytes_written < 0)
+					{
+						std::puts("Error writting bytes\n");
+						//std::printf("writing file %d\n", buffer->client_fd);
+
+						// TODO: what to do
+						cqes_handled++;
+						continue;
+					}
+
+					buffer->bytes_written += partial_bytes_written;
+
+					// Still have more to write from last read
+					if (buffer->bytes_written < buffer->bytes_read)
+					{
+						auto write_sqe = io_uring_get_sqe(&ring);
+						io_uring_sqe_set_data(write_sqe, buffer);
+						io_uring_prep_send(write_sqe, buffer->client_fd, buffer->buffer.data() + buffer->bytes_written, static_cast<size_t>(buffer->bytes_read - buffer->bytes_written), 0);
+					}
+					// Writes finished, read more
+					else
+					{
+						// reuse same buffer, but reset stats
+						buffer->type = Buffer::Type::Recv;
+						buffer->bytes_read = 0;
+						buffer->bytes_written = 0;
+
+						auto read_sqe = io_uring_get_sqe(&ring);
+						io_uring_sqe_set_data(read_sqe, buffer);
+						io_uring_prep_recv(read_sqe, buffer->client_fd, buffer->buffer.data(), BUFFER_SIZE, 0);
+					}
+				}
+			}
+
+			cqes_handled++;
 		}
-		else
-		{
-			//std::puts("Client socket closed\n");
-		}
+		io_uring_cq_advance(&ring, cqes_handled);
 	}
 
 	if (::close(socketFd) == -1)
