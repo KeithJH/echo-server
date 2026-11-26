@@ -8,14 +8,21 @@
 #include <thread>
 #include <unistd.h>
 
-static constexpr std::string_view message = R"(
-A somewhat long string to pad out the payload
-A somewhat long string to pad out the payload
-A somewhat long string to pad out the payload
-A somewhat long string to pad out the payload
-A somewhat long string to pad out the payload
-A somewhat long string to pad out the payload
-)";
+constexpr size_t MAX_MESSAGE_SIZE = 1024 << 4;
+typedef std::array<std::byte, MAX_MESSAGE_SIZE> message_buffer;
+constexpr message_buffer gen_test_message_buffer()
+{
+	message_buffer test_buffer {};
+
+	unsigned char val {0};
+	for (auto &elem : test_buffer)
+	{
+		elem = std::byte {val++};
+	}
+
+	return test_buffer;
+}
+constexpr message_buffer message = gen_test_message_buffer();
 
 std::atomic<int> num_requests{0};
 
@@ -26,6 +33,7 @@ union sockaddr_union
 };
 sockaddr_union server_address;
 int socket_domain;
+size_t num_bytes_to_send;
 
 bool test_server_response(std::stop_token, bool );
 void request_loop(std::stop_token);
@@ -36,7 +44,7 @@ int main(int argc, char **argv)
 	// Parse arguments
 	if (argc < 3)
 	{
-		::printf("Usage: echo-client <socket_type> <argument>\n");
+		::printf("Usage: echo-client <socket_type> <argument> [send_message_size]\n");
 		::printf("echo-client inet <port>\n");
 		::printf("echo-client unix <path>\n");
 		return 1;
@@ -52,6 +60,7 @@ int main(int argc, char **argv)
 		server_address.inet_server_address.sin_family = AF_INET;
 		server_address.inet_server_address.sin_port = htons(port);
 		server_address.inet_server_address.sin_addr.s_addr = INADDR_ANY;
+		::printf("Connecting with 'inet' on port %d\n", port);
 		break;
 	}
 
@@ -62,6 +71,7 @@ int main(int argc, char **argv)
 		server_address.unix_server_address.sun_family = AF_UNIX;
 
 		strcpy(server_address.unix_server_address.sun_path, &argv[2][0]);
+		::printf("Connecting with 'unix' on file %s\n", &argv[2][0]);
 		break;
 	}
 
@@ -71,6 +81,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	}
+
+	// TODO: Fail more gracefully with size of 0
+	num_bytes_to_send = 1024;
+	if (argc > 3)
+	{
+		num_bytes_to_send = std::max(MAX_MESSAGE_SIZE, static_cast<size_t>(std::atoi(&argv[2][0])));
+	}
+	::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
+
 
 	// Initial worker threads
 	std::vector<std::jthread> request_threads;
@@ -143,41 +162,53 @@ bool test_server_response(std::stop_token stoken, bool keepAlive)
 		return false;
 	}
 
-	const char* sendBuffer = message.data();
-	constexpr ssize_t sendBufferBytes = message.length();
-	ssize_t writtenBytes{0};
-
+	size_t writtenBytes{0};
 	do
 	{
-		while (writtenBytes < sendBufferBytes)
+		while (writtenBytes < num_bytes_to_send)
 		{
 			ssize_t partialWrittenBytes =
-				::send(socketFd, sendBuffer + writtenBytes, static_cast<size_t>(sendBufferBytes - writtenBytes), 0);
+				::send(socketFd, &message[0] + writtenBytes, num_bytes_to_send - writtenBytes, 0);
 			if (partialWrittenBytes <= 0)
 			{
 				::puts("Failed to send bytes to client\n");
 				return false;
 			}
 
-			writtenBytes += partialWrittenBytes;
+			writtenBytes += static_cast<size_t>(partialWrittenBytes);
 		}
 
-		char receiveBuffer[sendBufferBytes + 1];
+		message_buffer receive_buffer;
 
-		ssize_t readBytes = 0;
-		while (readBytes < sendBufferBytes)
+		size_t readBytes = 0;
+		while (readBytes < num_bytes_to_send)
 		{
-			auto newBytes = ::recv(socketFd, receiveBuffer, sizeof(receiveBuffer), 0);
+			auto newBytes = ::recv(socketFd, &receive_buffer[0], receive_buffer.size(), 0);
+			if (newBytes < 0)
+			{
+				::puts("Failed to recv bytes from the client\n");
+				::close(socketFd);
+				return false;
+			}
 
-			//buffer[newBytes+1]=0;
-			//::puts(buffer);
+#if 1
+			for (size_t i = 0; i < static_cast<size_t>(newBytes); i++)
+			{
+				if (receive_buffer[i] != message[i + readBytes])
+				{
+					::puts("Something was wrong with the contents of the message echo'd back!\n");
+					::close(socketFd);
+					return false;
+				}
+			}
+#endif
 
-			readBytes += newBytes;
+			readBytes += static_cast<size_t>(newBytes);
 		}
 
-		if (readBytes != sendBufferBytes)
+		if (readBytes != num_bytes_to_send)
 		{
-			::puts("Something was wrong with the message echo'd back!\n");
+			::puts("Something was wrong with the length of the message echo'd back!\n");
 			::close(socketFd);
 			return false;
 		}
