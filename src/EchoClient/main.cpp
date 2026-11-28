@@ -29,7 +29,6 @@ constexpr message_buffer message = gen_test_message_buffer();
 std::atomic<int> num_requests{0};
 
 EchoServer::sockaddr_config socket_config;
-int socket_domain;
 size_t num_bytes_to_send;
 
 bool test_server_response(std::stop_token, bool );
@@ -125,7 +124,7 @@ bool recv_and_validate(int fd, const std::span<const std::byte> reference_data, 
 		auto newBytes = ::recv(fd, &buffer[0], buffer.size(), 0);
 		if (newBytes < 0)
 		{
-			std::puts("Failed to recv bytes from the client\n");
+			std::perror("Failed to recv bytes from the client");
 			return false;
 		}
 
@@ -134,7 +133,7 @@ bool recv_and_validate(int fd, const std::span<const std::byte> reference_data, 
 		{
 			if (buffer[i] != reference_data[i + readBytes])
 			{
-				std::puts("Something was wrong with the contents of the message echo'd back!\n");
+				std::fputs("Something was wrong with the contents of the message echo'd back!\n", stderr);
 				return false;
 			}
 		}
@@ -145,7 +144,7 @@ bool recv_and_validate(int fd, const std::span<const std::byte> reference_data, 
 
 	if (readBytes != reference_data.size())
 	{
-		std::puts("Something was wrong with the length of the message echo'd back!\n");
+		std::fputs("Something was wrong with the length of the message echo'd back!\n", stderr);
 		return false;
 	}
 
@@ -163,7 +162,7 @@ bool echo_and_validate(int fd, const std::span<const std::byte> data)
 			::send(fd, &data[0] + written_bytes, data.size() - written_bytes, 0);
 		if (partial_written_bytes <= 0)
 		{
-			std::puts("Failed to send bytes to client\n");
+			std::perror("Failed to send bytes to client");
 			::close(fd);
 			return false;
 		}
