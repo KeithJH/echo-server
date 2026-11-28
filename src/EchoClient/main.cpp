@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <netinet/in.h>
+#include <span>
 #include <stop_token>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -116,70 +117,91 @@ void request_loop(std::stop_token stoken)
 	}
 }
 
-bool test_server_response(std::stop_token stoken, bool keepAlive)
+bool send_bytes(int fd, const std::span<const std::byte> data)
 {
-	int socketFd = EchoServer::open_socket(socket_config);
-	if (socketFd == -1) return false;
+	size_t writtenBytes {0};
 
-	int connectResult = ::connect(socketFd, reinterpret_cast<sockaddr *>(&socket_config.server_address),
-							   socket_config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+	while (writtenBytes < data.size())
+	{
+			ssize_t partialWrittenBytes =
+				::send(fd, &data[0] + writtenBytes, data.size() - writtenBytes, 0);
+			if (partialWrittenBytes <= 0)
+			{
+				std::puts("Failed to send bytes to client\n");
+				::close(fd);
+				return false;
+			}
+
+			writtenBytes += static_cast<size_t>(partialWrittenBytes);
+	}
+
+	return true;
+}
+
+bool recv_and_validate(int fd, const std::span<const std::byte> reference_data, std::span<std::byte> buffer)
+{
+	size_t readBytes = 0;
+	while (readBytes < num_bytes_to_send)
+	{
+		auto newBytes = ::recv(fd, &buffer[0], buffer.size(), 0);
+		if (newBytes < 0)
+		{
+			std::puts("Failed to recv bytes from the client\n");
+			::close(fd);
+			return false;
+		}
+
+#if 1
+		for (size_t i = 0; i < static_cast<size_t>(newBytes); i++)
+		{
+			if (buffer[i] != reference_data[i + readBytes])
+			{
+				std::puts("Something was wrong with the contents of the message echo'd back!\n");
+				::close(fd);
+				return false;
+			}
+		}
+#endif
+
+		readBytes += static_cast<size_t>(newBytes);
+	}
+
+	if (readBytes != num_bytes_to_send)
+	{
+		std::puts("Something was wrong with the length of the message echo'd back!\n");
+		::close(fd);
+		return false;
+	}
+
+	return true;
+}
+
+bool connect_socket(int fd, EchoServer::sockaddr_config &config)
+{
+	int connectResult = ::connect(fd, reinterpret_cast<sockaddr *>(&config.server_address),
+							   config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
 	if (connectResult == -1)
 	{
 		::puts("Could not connect to server\n");
 		return false;
 	}
 
-	size_t writtenBytes{0};
+	return true;
+}
+
+bool test_server_response(std::stop_token stoken, bool keepAlive)
+{
+	int socketFd = EchoServer::open_socket(socket_config);
+	if (socketFd == -1) return false;
+
+	if (!connect_socket(socketFd, socket_config)) return false;
+
+	auto message_span = std::span {message.data(), num_bytes_to_send};
+	message_buffer receive_buffer;
 	do
 	{
-		// TODO: similarity with common logic?
-		while (writtenBytes < num_bytes_to_send)
-		{
-			ssize_t partialWrittenBytes =
-				::send(socketFd, &message[0] + writtenBytes, num_bytes_to_send - writtenBytes, 0);
-			if (partialWrittenBytes <= 0)
-			{
-				::puts("Failed to send bytes to client\n");
-				return false;
-			}
-
-			writtenBytes += static_cast<size_t>(partialWrittenBytes);
-		}
-
-		message_buffer receive_buffer;
-
-		size_t readBytes = 0;
-		while (readBytes < num_bytes_to_send)
-		{
-			auto newBytes = ::recv(socketFd, &receive_buffer[0], receive_buffer.size(), 0);
-			if (newBytes < 0)
-			{
-				::puts("Failed to recv bytes from the client\n");
-				::close(socketFd);
-				return false;
-			}
-
-#if 1
-			for (size_t i = 0; i < static_cast<size_t>(newBytes); i++)
-			{
-				if (receive_buffer[i] != message[i + readBytes])
-				{
-					::puts("Something was wrong with the contents of the message echo'd back!\n");
-					::close(socketFd);
-					return false;
-				}
-			}
-#endif
-
-			readBytes += static_cast<size_t>(newBytes);
-		}
-
-		if (readBytes != num_bytes_to_send)
-		{
-			::puts("Something was wrong with the length of the message echo'd back!\n");
-			::close(socketFd);
-			return false;
-		}
+		if (!send_bytes(socketFd, message_span)) return false;
+		if (!recv_and_validate(socketFd, message_span, receive_buffer)) return false;
 	}
 	while (keepAlive && !stoken.stop_requested());
 
