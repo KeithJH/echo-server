@@ -63,4 +63,17 @@ namespace EchoServer
 
 		return fd;
 	}
+
+	bool connect_socket(int fd, sockaddr_config &config)
+	{
+		int result = ::connect(fd, reinterpret_cast<sockaddr *>(&config.server_address),
+								   config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+		if (result == -1)
+		{
+			std::perror("Could not connect to socket");
+			return false;
+		}
+
+		return true;
+	}
 }
