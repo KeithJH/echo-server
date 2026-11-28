@@ -58,12 +58,12 @@ void signal_handler([[maybe_unused]] int signal)
 	std::puts("Interrupt received. Program will finish after next client close.\n");
 }
 
-bool echo_buffer(int fd, const std::span<const std::byte> &data, size_t bytes_to_send)
+bool echo_buffer(int fd, const std::span<const std::byte> &data)
 {
 	size_t written_bytes {0};
-	while (written_bytes < bytes_to_send)
+	while (written_bytes < data.size())
 	{
-		ssize_t partial_write_bytes = ::send(fd, &data[0] + written_bytes, bytes_to_send - written_bytes, MSG_NOSIGNAL);
+		ssize_t partial_write_bytes = ::send(fd, &data[0] + written_bytes, data.size() - written_bytes, MSG_NOSIGNAL);
 		if (partial_write_bytes <= 0)
 		{
 			std::perror("Failed during a send to client");
@@ -78,15 +78,17 @@ bool echo_buffer(int fd, const std::span<const std::byte> &data, size_t bytes_to
 
 bool echo(int fd)
 {
-	buffer data;
-	ssize_t read_bytes = ::recv(fd, &data[0], data.size(), 0);
+	buffer data_buffer;
+	auto data_span = std::span { data_buffer };
+
+	ssize_t read_bytes = ::recv(fd, &data_buffer[0], data_buffer.size(), 0);
 	while (read_bytes > 0)
 	{
-		if (!echo_buffer(fd, data, static_cast<size_t>(read_bytes)))
+		if (!echo_buffer(fd, data_span.subspan(0, static_cast<size_t>(read_bytes))))
 		{
 			break;
 		}
-		read_bytes = ::recv(fd, &data[0], data.size(), 0);
+		read_bytes = ::recv(fd, &data_buffer[0], data_buffer.size(), 0);
 	}
 
 	return read_bytes == 0;
