@@ -127,5 +127,11 @@ int main(int argc, char **argv)
 	}
 
 	close_socket(socket_fd);
+	if (socket_config.socket_domain == AF_UNIX)
+	{
+		// TODO: refactor
+		::unlink(socket_config.server_address.unix_server_address.sun_path);
+	}
+
 	return 0;
 }
