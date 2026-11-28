@@ -1,6 +1,8 @@
 #include "EchoServer/common.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace EchoServer
 {
@@ -62,6 +64,26 @@ namespace EchoServer
 		}
 
 		return fd;
+	}
+
+	bool close_socket(int fd, sockaddr_config &config)
+	{
+		if (::close(fd) == -1)
+		{
+			std::perror("Could not close server socket");
+			return false;
+		}
+		else
+		{
+			std::puts("Server socket closed\n");
+		}
+
+		if (config.socket_domain == AF_UNIX)
+		{
+			::unlink(config.server_address.unix_server_address.sun_path);
+		}
+
+		return true;
 	}
 
 	bool connect_socket(int fd, sockaddr_config &config)

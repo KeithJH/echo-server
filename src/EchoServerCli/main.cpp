@@ -39,18 +39,6 @@ bool bind_and_listen(EchoServer::sockaddr_config &config, int fd, int backlog = 
 	return true;
 }
 
-void close_socket(int fd)
-{
-	if (::close(fd) == -1)
-	{
-		std::perror("Could not close server socket");
-	}
-	else
-	{
-		std::puts("Server socket closed\n");
-	}
-}
-
 bool keep_running = true;
 void signal_handler([[maybe_unused]] int signal)
 {
@@ -126,12 +114,6 @@ int main(int argc, char **argv)
 		::close(client_fd);
 	}
 
-	close_socket(socket_fd);
-	if (socket_config.socket_domain == AF_UNIX)
-	{
-		// TODO: refactor
-		::unlink(socket_config.server_address.unix_server_address.sun_path);
-	}
-
+	EchoServer::close_socket(socket_fd, socket_config);
 	return 0;
 }
