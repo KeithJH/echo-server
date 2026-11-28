@@ -1,3 +1,4 @@
+#include "EchoServer/common.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -26,12 +27,7 @@ constexpr message_buffer message = gen_test_message_buffer();
 
 std::atomic<int> num_requests{0};
 
-union sockaddr_union
-{
-	sockaddr_in inet_server_address;
-	sockaddr_un unix_server_address;
-};
-sockaddr_union server_address;
+EchoServer::sockaddr_config socket_config;
 int socket_domain;
 size_t num_bytes_to_send;
 
@@ -39,48 +35,23 @@ bool test_server_response(std::stop_token, bool );
 void request_loop(std::stop_token);
 void long_request_loop(std::stop_token);
 
+void print_usage()
+{
+	std::puts("Usage: echo-client <socket_type> <argument> [send_message_size]\n");
+	std::puts("echo-client inet <port>\n");
+	std::puts("echo-client unix <path>\n");
+}
+
 int main(int argc, char **argv)
 {
 	// Parse arguments
 	if (argc < 3)
 	{
-		::printf("Usage: echo-client <socket_type> <argument> [send_message_size]\n");
-		::printf("echo-client inet <port>\n");
-		::printf("echo-client unix <path>\n");
+		print_usage();
 		return 1;
 	}
 
-	switch (argv[1][0])
-	{
-	case 'i':
-	case 'I':
-	{
-		socket_domain = AF_INET;
-		unsigned short port = static_cast<unsigned short>(atoi(&argv[2][0]));
-		server_address.inet_server_address.sin_family = AF_INET;
-		server_address.inet_server_address.sin_port = htons(port);
-		server_address.inet_server_address.sin_addr.s_addr = INADDR_ANY;
-		::printf("Connecting with 'inet' on port %d\n", port);
-		break;
-	}
-
-	case 'u':
-	case 'U':
-	{
-		socket_domain = AF_UNIX;
-		server_address.unix_server_address.sun_family = AF_UNIX;
-
-		strcpy(server_address.unix_server_address.sun_path, &argv[2][0]);
-		::printf("Connecting with 'unix' on file %s\n", &argv[2][0]);
-		break;
-	}
-
-	default:
-	{
-		::printf("Unknown socket type\n");
-		return 1;
-	}
-	}
+	if (!EchoServer::parse_sockaddr_args(argv[1], argv[2], socket_config)) return 2;
 
 	// TODO: Fail more gracefully with size of 0
 	num_bytes_to_send = 1024;
@@ -88,7 +59,7 @@ int main(int argc, char **argv)
 	{
 		num_bytes_to_send = std::max(MAX_MESSAGE_SIZE, static_cast<size_t>(std::atoi(&argv[2][0])));
 	}
-	::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
+	std::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
 
 
 	// Initial worker threads
@@ -147,15 +118,11 @@ void request_loop(std::stop_token stoken)
 
 bool test_server_response(std::stop_token stoken, bool keepAlive)
 {
-	int socketFd = ::socket(socket_domain, SOCK_STREAM, 0);
-	if (socketFd == -1)
-	{
-		::puts("Could not create client socket\n");
-		return false;
-	}
+	int socketFd = EchoServer::open_socket(socket_config);
+	if (socketFd == -1) return false;
 
-	int connectResult = ::connect(socketFd, reinterpret_cast<sockaddr *>(&server_address),
-							   socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+	int connectResult = ::connect(socketFd, reinterpret_cast<sockaddr *>(&socket_config.server_address),
+							   socket_config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
 	if (connectResult == -1)
 	{
 		::puts("Could not connect to server\n");
@@ -165,6 +132,7 @@ bool test_server_response(std::stop_token stoken, bool keepAlive)
 	size_t writtenBytes{0};
 	do
 	{
+		// TODO: similarity with common logic?
 		while (writtenBytes < num_bytes_to_send)
 		{
 			ssize_t partialWrittenBytes =

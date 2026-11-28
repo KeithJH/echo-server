@@ -1,23 +1,15 @@
+#include "EchoServer/common.hpp"
 #include <array>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <netinet/in.h>
+#include <span>
 #include <string_view>
 #include <sys/un.h>
 #include <unistd.h>
 
-union sockaddr_union
-{
-	sockaddr_in inet_server_address;
-	sockaddr_un unix_server_address;
-};
-struct sockaddr_config
-{
-	int socket_domain;
-	sockaddr_union server_address;
-};
-sockaddr_config socket_config;
+EchoServer::sockaddr_config socket_config;
 
 constexpr size_t BUFFER_SIZE = 1024;
 typedef std::array<std::byte, BUFFER_SIZE> buffer;
@@ -29,64 +21,7 @@ void print_usage()
 	std::puts("echo-server unix <path>\n");
 }
 
-void arg_to_inet_config(const std::string_view arg, sockaddr_config &config)
-{
-	unsigned short port = static_cast<unsigned short>(std::atoi(arg.begin()));
-
-	config.socket_domain = AF_INET;
-	config.server_address.inet_server_address.sin_family = AF_INET;
-	config.server_address.inet_server_address.sin_port = htons(port);
-	config.server_address.inet_server_address.sin_addr.s_addr = INADDR_ANY;
-}
-
-void arg_to_unix_config(const std::string_view arg, sockaddr_config &config)
-{
-	config.socket_domain = AF_UNIX;
-	config.server_address.unix_server_address.sun_family = AF_UNIX;
-
-	strcpy(config.server_address.unix_server_address.sun_path, arg.begin());
-}
-
-bool parse_sockaddr_args(const std::string_view socket_domain, const std::string_view socket_arg, sockaddr_config &config)
-{
-	switch (socket_domain[0])
-	{
-		case 'i':
-		case 'I':
-		{
-			arg_to_inet_config(socket_arg, config);
-			break;
-		}
-
-		case 'u':
-		case 'U':
-		{
-			arg_to_unix_config(socket_arg, config);
-			break;
-		}
-
-		default:
-		{
-			std::fputs("Unknown socket type\n", stderr);
-			return false;
-		}
-	}
-
-	return true;
-}
-
-int open_socket(sockaddr_config &config)
-{
-	int fd = ::socket(config.socket_domain, SOCK_STREAM, 0);
-	if (fd == -1)
-	{
-		std::perror("Could not create socket from config: ");
-	}
-
-	return fd;
-}
-
-bool bind_and_listen(sockaddr_config &config, int fd, int backlog = 4096)
+bool bind_and_listen(EchoServer::sockaddr_config &config, int fd, int backlog = 4096)
 {
 	if (::bind(fd, reinterpret_cast<sockaddr *>(&config.server_address),
 			config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un)) == -1)
@@ -123,7 +58,7 @@ void signal_handler([[maybe_unused]] int signal)
 	std::puts("Interrupt received. Program will finish after next client close.\n");
 }
 
-bool echo_buffer(int fd, buffer &data, size_t bytes_to_send)
+bool echo_buffer(int fd, const std::span<const std::byte> &data, size_t bytes_to_send)
 {
 	size_t written_bytes {0};
 	while (written_bytes < bytes_to_send)
@@ -165,9 +100,9 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (!parse_sockaddr_args(argv[1], argv[2], socket_config)) return 2;
+	if (!EchoServer::parse_sockaddr_args(argv[1], argv[2], socket_config)) return 2;
 
-	int socket_fd = open_socket(socket_config);
+	int socket_fd = EchoServer::open_socket(socket_config);
 	if (socket_fd == -1) return 3;
 
 	if (!bind_and_listen(socket_config, socket_fd)) return 4;
