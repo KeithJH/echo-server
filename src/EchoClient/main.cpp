@@ -57,7 +57,7 @@ int main(int argc, char **argv)
 	num_bytes_to_send = 1024;
 	if (argc > 3)
 	{
-		num_bytes_to_send = std::max(MAX_MESSAGE_SIZE, static_cast<size_t>(std::atoi(&argv[2][0])));
+		num_bytes_to_send = std::min(MAX_MESSAGE_SIZE, static_cast<size_t>(std::atoi(&argv[3][0])));
 	}
 	std::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
 
