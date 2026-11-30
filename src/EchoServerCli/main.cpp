@@ -130,6 +130,15 @@ class epoll_server
 	};
 	std::array<connection, MAX_CONNECTIONS> _connections;
 
+	static constexpr bool error_is_would_block(int err)
+	{
+#if EWOULDBLOCK == EAGAIN
+		return err == EWOULDBLOCK;
+#else
+		return err == EWOULDBLOCK || err == EAGAIN;
+#endif
+	}
+
 	// TODO: start from last used index instead of always starting from zero?
 	size_t get_available_connection_index()
 	{
@@ -199,11 +208,7 @@ class epoll_server
 			else
 			{
 				// Actual failure vs recv would block
-#if EAGAIN == EWOULDBLOCK
-				if (errno != EWOULDBLOCK)
-#else
-				if (errno != EAGAIN && errno != EWOULDBLOCK)
-#endif
+				if (!error_is_would_block(errno))
 				{
 					std::perror("Failed to recv from client");
 					conn.close_file = true;
@@ -224,11 +229,7 @@ class epoll_server
 				conn.head += static_cast<size_t>(partial_write_bytes);
 				conn.pending_bytes -= static_cast<size_t>(partial_write_bytes);
 			}
-#if EAGAIN == EWOULDBLOCK
-			if (errno != EWOULDBLOCK)
-#else
-			if (errno != EAGAIN && errno != EWOULDBLOCK)
-#endif
+			else if (error_is_would_block(errno))
 			{
 				break;
 			}
