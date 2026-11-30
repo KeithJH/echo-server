@@ -1,5 +1,6 @@
 #include "EchoServer/common.hpp"
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <span>
 #include <string_view>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -115,8 +117,34 @@ class epoll_server
 	int _listen_fd;
 	int _epoll_fd;
 
+	static constexpr size_t MAX_CONNECTIONS = 50;
+	struct connection
+	{
+		bool in_use;
+		int fd;
+		buffer data;
+	};
+	std::array<connection, MAX_CONNECTIONS> _connections;
+
+	// TODO: start from last used index instead of always starting from zero?
+	size_t get_available_connection_index()
+	{
+		for (size_t i = 0; i < _connections.size(); i++)
+		{
+			if (!_connections[i].in_use)
+				return i;
+		}
+		return MAX_CONNECTIONS;
+	}
+
 	bool accept_client()
 	{
+		size_t connection_index = get_available_connection_index();
+		if (connection_index >= MAX_CONNECTIONS)
+		{
+			std::fputs("Could not accept a new client due to lack of buffers\n", stderr);
+			return false;
+		}
 
 		int client_fd = ::accept(_listen_fd, nullptr, nullptr);
 		if (client_fd < 0)
@@ -127,13 +155,15 @@ class epoll_server
 
 		epoll_event add_client;
 		add_client.events = EPOLLIN;
-		add_client.data.fd = client_fd;
+		add_client.data.u64 = connection_index;
 		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, client_fd, &add_client) == -1)
 		{
-			perror("Failed to add a new client to epoll");
+			std::perror("Failed to add a new client to epoll");
 			return false;
 		}
 
+		_connections[connection_index].in_use = true;
+		_connections[connection_index].fd = client_fd;
 		return true;
 	}
 
@@ -144,16 +174,16 @@ public:
 		_epoll_fd = epoll_create1(0);
 		if (_epoll_fd == -1)
 		{
-			perror("Failed to create epoll fd");
+			std::perror("Failed to create epoll fd");
 			return false;
 		}
 
 		epoll_event add_server;
 		add_server.events = EPOLLIN;
-		add_server.data.fd = _listen_fd;
+		add_server.data.u64 = MAX_CONNECTIONS;
 		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, _listen_fd, &add_server) == -1)
 		{
-			perror("Failed to add listening socket to epoll");
+			std::perror("Failed to add listening socket to epoll");
 			return false;
 		}
 
@@ -167,34 +197,65 @@ public:
 		int num_events = epoll_wait(_epoll_fd, &events[0], events.size(), -1);
 		if (num_events < 0)
 		{
-			perror("Failed to wait on epoll");
+			std::perror("Failed to wait on epoll");
 			return false;
 		}
+		if (num_events > 7)
+			std::printf("Epoll events = %d\n", num_events);
 
 		for (size_t i = 0; i < static_cast<size_t>(num_events); i++)
 		{
 			auto &event = events[i];
-			if (event.data.fd == _listen_fd)
+			if (event.data.u64 == MAX_CONNECTIONS)
 			{
 				accept_client();
 			}
 			else if (event.events & EPOLLIN)
 			{
-				buffer message_buffer;
+				connection &conn = _connections[event.data.u64];
 
-				// TODO: non-blocking and check EAGAIN
-				ssize_t read_bytes = ::recv(event.data.fd, &message_buffer[0], message_buffer.size(), 0);
-				if (read_bytes < 0)
+				// TODO: doesn't handle pending reads > buffer size
+				size_t total_read_bytes = 0;
+				bool close_file = false;
+				for (;;)
 				{
-					perror("Failed to recv from client");
+					ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[total_read_bytes], conn.data.size() - total_read_bytes, MSG_DONTWAIT);
+
+					// Read more data
+					if (partial_read_bytes > 0)
+					{
+						total_read_bytes += static_cast<size_t>(partial_read_bytes);
+					}
+					// EOF
+					else if (partial_read_bytes == 0)
+					{
+						close_file = true;
+						break;
+					}
+					// Failure
+					else
+					{
+						// Actual failure vs recv would block
+						if (errno != EAGAIN)
+						{
+							std::perror("Failed to recv from client");
+							close_file = true;
+						}
+						break;
+					}
 				}
-				if (read_bytes <= 0)
+
+				if (total_read_bytes > 0)
 				{
-					::close(event.data.fd);
+					basic_server::echo_buffer(conn.fd, std::span { conn.data.data(), total_read_bytes });
+				}
+
+				if (close_file)
+				{
+					conn.in_use = false;
+					::close(conn.fd);
 					continue;
 				}
-
-				basic_server::echo_buffer(event.data.fd, std::span { message_buffer.data(), static_cast<size_t>(read_bytes) });
 			}
 		}
 
