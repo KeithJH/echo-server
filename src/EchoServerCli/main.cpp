@@ -14,7 +14,7 @@
 
 EchoServer::sockaddr_config socket_config;
 
-constexpr size_t BUFFER_SIZE = 1024;
+constexpr size_t BUFFER_SIZE = 1024 * 2;
 typedef std::array<std::byte, BUFFER_SIZE> buffer;
 
 void print_usage()
@@ -127,6 +127,16 @@ class epoll_server
 		size_t tail;
 		size_t pending_bytes;
 		buffer data;
+
+		void prepare_for_reuse(int new_fd)
+		{
+			in_use = true;
+			fd = new_fd;
+			close_file = false;
+			head = 0;
+			tail = head;
+			pending_bytes = 0;
+		}
 	};
 	std::array<connection, MAX_CONNECTIONS> _connections;
 
@@ -167,7 +177,7 @@ class epoll_server
 		}
 
 		epoll_event add_client;
-		add_client.events = EPOLLIN | EPOLLOUT;
+		add_client.events = EPOLLIN | EPOLLOUT | 0; // TODO: edge trigger with EPOLLET?
 		add_client.data.u64 = connection_index;
 		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, client_fd, &add_client) == -1)
 		{
@@ -175,27 +185,24 @@ class epoll_server
 			return false;
 		}
 
-		_connections[connection_index].in_use = true;
-		_connections[connection_index].fd = client_fd;
-		_connections[connection_index].close_file = false;
-		_connections[connection_index].head = 0;
-		_connections[connection_index].tail = 0;
-		_connections[connection_index].pending_bytes = 0;
+		_connections[connection_index].prepare_for_reuse(client_fd);
 		return true;
 	}
 
 	void recv_loop_nonblock(connection &conn)
 	{
-		// TODO: use as circular buffer?
 		// While we still have room in the buffer
-		while (conn.tail < conn.data.size())
+		while (conn.pending_bytes < conn.data.size())
 		{
-			ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[conn.tail], conn.data.size() - conn.tail, MSG_DONTWAIT);
+			size_t length_to_end = conn.data.size() - conn.tail;
+			size_t bytes_to_read = conn.tail >= conn.head ? length_to_end : conn.head - conn.tail;
+
+			ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[conn.tail], bytes_to_read, MSG_DONTWAIT);
 
 			// Read more data
 			if (partial_read_bytes > 0)
 			{
-				conn.tail += static_cast<size_t>(partial_read_bytes);
+				conn.tail = (conn.tail + static_cast<size_t>(partial_read_bytes)) % conn.data.size();
 				conn.pending_bytes += static_cast<size_t>(partial_read_bytes);
 			}
 			// EOF
@@ -220,13 +227,14 @@ class epoll_server
 
 	bool send_loop_nonblock(connection &conn)
 	{
-		// TODO: use as circular buffer?
-		while (conn.pending_bytes)
+		// While we still have pending bytes to send
+		while (conn.pending_bytes > 0)
 		{
-			ssize_t partial_write_bytes = ::send(conn.fd, &conn.data[conn.head], conn.pending_bytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+			size_t length_to_end = conn.data.size() - conn.head;
+			ssize_t partial_write_bytes = ::send(conn.fd, &conn.data[conn.head], std::min(length_to_end, conn.pending_bytes), MSG_NOSIGNAL | MSG_DONTWAIT);
 			if (partial_write_bytes >= 0)
 			{
-				conn.head += static_cast<size_t>(partial_write_bytes);
+				conn.head = (conn.head + static_cast<size_t>(partial_write_bytes)) % conn.data.size();
 				conn.pending_bytes -= static_cast<size_t>(partial_write_bytes);
 			}
 			else if (error_is_would_block(errno))
