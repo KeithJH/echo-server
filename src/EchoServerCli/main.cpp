@@ -217,7 +217,9 @@ public:
 				// TODO: doesn't handle pending reads > buffer size
 				size_t total_read_bytes = 0;
 				bool close_file = false;
-				for (;;)
+
+				// While we still have room in the buffer
+				while (conn.data.size() - total_read_bytes > 0)
 				{
 					ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[total_read_bytes], conn.data.size() - total_read_bytes, MSG_DONTWAIT);
 
@@ -236,7 +238,11 @@ public:
 					else
 					{
 						// Actual failure vs recv would block
-						if (errno != EAGAIN)
+#if EAGAIN == EWOULDBLOCK
+						if (errno != EWOULDBLOCK)
+#else
+						if (errno != EAGAIN && errno != EWOULDBLOCK)
+#endif
 						{
 							std::perror("Failed to recv from client");
 							close_file = true;
