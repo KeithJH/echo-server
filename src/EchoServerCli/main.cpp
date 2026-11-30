@@ -113,7 +113,7 @@ public:
 
 class epoll_server
 {
-	static constexpr int MAX_EPOLL_EVENTS = 10;
+	static constexpr int MAX_EPOLL_EVENTS = 100;
 	int _listen_fd;
 	int _epoll_fd;
 
@@ -121,7 +121,11 @@ class epoll_server
 	struct connection
 	{
 		bool in_use;
+		bool close_file;
 		int fd;
+		size_t head;
+		size_t tail;
+		size_t pending_bytes;
 		buffer data;
 	};
 	std::array<connection, MAX_CONNECTIONS> _connections;
@@ -154,7 +158,7 @@ class epoll_server
 		}
 
 		epoll_event add_client;
-		add_client.events = EPOLLIN;
+		add_client.events = EPOLLIN | EPOLLOUT;
 		add_client.data.u64 = connection_index;
 		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, client_fd, &add_client) == -1)
 		{
@@ -164,6 +168,86 @@ class epoll_server
 
 		_connections[connection_index].in_use = true;
 		_connections[connection_index].fd = client_fd;
+		_connections[connection_index].close_file = false;
+		_connections[connection_index].head = 0;
+		_connections[connection_index].tail = 0;
+		_connections[connection_index].pending_bytes = 0;
+		return true;
+	}
+
+	void recv_loop_nonblock(connection &conn)
+	{
+		// TODO: use as circular buffer?
+		// While we still have room in the buffer
+		while (conn.tail < conn.data.size())
+		{
+			ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[conn.tail], conn.data.size() - conn.tail, MSG_DONTWAIT);
+
+			// Read more data
+			if (partial_read_bytes > 0)
+			{
+				conn.tail += static_cast<size_t>(partial_read_bytes);
+				conn.pending_bytes += static_cast<size_t>(partial_read_bytes);
+			}
+			// EOF
+			else if (partial_read_bytes == 0)
+			{
+				conn.close_file = true;
+				break;
+			}
+			// Failure
+			else
+			{
+				// Actual failure vs recv would block
+#if EAGAIN == EWOULDBLOCK
+				if (errno != EWOULDBLOCK)
+#else
+				if (errno != EAGAIN && errno != EWOULDBLOCK)
+#endif
+				{
+					std::perror("Failed to recv from client");
+					conn.close_file = true;
+				}
+				break;
+			}
+		}
+	}
+
+	bool send_loop_nonblock(connection &conn)
+	{
+		// TODO: use as circular buffer?
+		while (conn.pending_bytes)
+		{
+			ssize_t partial_write_bytes = ::send(conn.fd, &conn.data[conn.head], conn.pending_bytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+			if (partial_write_bytes >= 0)
+			{
+				conn.head += static_cast<size_t>(partial_write_bytes);
+				conn.pending_bytes -= static_cast<size_t>(partial_write_bytes);
+			}
+#if EAGAIN == EWOULDBLOCK
+			if (errno != EWOULDBLOCK)
+#else
+			if (errno != EAGAIN && errno != EWOULDBLOCK)
+#endif
+			{
+				break;
+			}
+			else
+			{
+				std::perror("Failed during a send to client");
+				conn.close_file = true;
+				conn.pending_bytes = 0;
+				return false;
+			}
+
+		}
+
+		if (conn.pending_bytes == 0)
+		{
+			conn.head = 0;
+			conn.tail = 0;
+		}
+
 		return true;
 	}
 
@@ -200,8 +284,6 @@ public:
 			std::perror("Failed to wait on epoll");
 			return false;
 		}
-		if (num_events > 7)
-			std::printf("Epoll events = %d\n", num_events);
 
 		for (size_t i = 0; i < static_cast<size_t>(num_events); i++)
 		{
@@ -210,53 +292,21 @@ public:
 			{
 				accept_client();
 			}
-			else if (event.events & EPOLLIN)
+			else
 			{
 				connection &conn = _connections[event.data.u64];
 
-				// TODO: doesn't handle pending reads > buffer size
-				size_t total_read_bytes = 0;
-				bool close_file = false;
-
-				// While we still have room in the buffer
-				while (conn.data.size() - total_read_bytes > 0)
+				if (event.events & EPOLLIN)
 				{
-					ssize_t partial_read_bytes = ::recv(conn.fd, &conn.data[total_read_bytes], conn.data.size() - total_read_bytes, MSG_DONTWAIT);
-
-					// Read more data
-					if (partial_read_bytes > 0)
-					{
-						total_read_bytes += static_cast<size_t>(partial_read_bytes);
-					}
-					// EOF
-					else if (partial_read_bytes == 0)
-					{
-						close_file = true;
-						break;
-					}
-					// Failure
-					else
-					{
-						// Actual failure vs recv would block
-#if EAGAIN == EWOULDBLOCK
-						if (errno != EWOULDBLOCK)
-#else
-						if (errno != EAGAIN && errno != EWOULDBLOCK)
-#endif
-						{
-							std::perror("Failed to recv from client");
-							close_file = true;
-						}
-						break;
-					}
+					recv_loop_nonblock(conn);
 				}
 
-				if (total_read_bytes > 0)
+				if (event.events & EPOLLOUT)
 				{
-					basic_server::echo_buffer(conn.fd, std::span { conn.data.data(), total_read_bytes });
+					send_loop_nonblock(conn);
 				}
 
-				if (close_file)
+				if (conn.pending_bytes == 0 && conn.close_file)
 				{
 					conn.in_use = false;
 					::close(conn.fd);
