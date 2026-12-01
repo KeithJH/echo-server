@@ -122,6 +122,8 @@ class epoll_server
 	{
 		bool in_use;
 		bool close_file;
+		bool recv_pending;
+		bool send_avail;
 		int fd;
 		size_t head;
 		size_t tail;
@@ -133,6 +135,8 @@ class epoll_server
 			in_use = true;
 			fd = new_fd;
 			close_file = false;
+			recv_pending = false;
+			send_avail = false;
 			head = 0;
 			tail = head;
 			pending_bytes = 0;
@@ -177,7 +181,7 @@ class epoll_server
 		}
 
 		epoll_event add_client;
-		add_client.events = EPOLLIN | EPOLLOUT | 0; // TODO: edge trigger with EPOLLET?
+		add_client.events = EPOLLIN | EPOLLOUT | EPOLLET;
 		add_client.data.u64 = connection_index;
 		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, client_fd, &add_client) == -1)
 		{
@@ -189,10 +193,12 @@ class epoll_server
 		return true;
 	}
 
-	void recv_loop_nonblock(connection &conn)
+	bool recv_loop_nonblock(connection &conn)
 	{
+		bool progress_was_made = false;
+
 		// While we still have room in the buffer
-		while (conn.pending_bytes < conn.data.size())
+		while (conn.recv_pending && conn.pending_bytes < conn.data.size())
 		{
 			size_t length_to_end = conn.data.size() - conn.tail;
 			size_t bytes_to_read = conn.tail >= conn.head ? length_to_end : conn.head - conn.tail;
@@ -204,12 +210,13 @@ class epoll_server
 			{
 				conn.tail = (conn.tail + static_cast<size_t>(partial_read_bytes)) % conn.data.size();
 				conn.pending_bytes += static_cast<size_t>(partial_read_bytes);
+				progress_was_made = true;
 			}
 			// EOF
 			else if (partial_read_bytes == 0)
 			{
 				conn.close_file = true;
-				break;
+				conn.recv_pending = false;
 			}
 			// Failure
 			else
@@ -220,15 +227,19 @@ class epoll_server
 					std::perror("Failed to recv from client");
 					conn.close_file = true;
 				}
-				break;
+				conn.recv_pending = false;
 			}
 		}
+
+		return progress_was_made;
 	}
 
 	bool send_loop_nonblock(connection &conn)
 	{
+		bool progress_was_made = false;
+
 		// While we still have pending bytes to send
-		while (conn.pending_bytes > 0)
+		while (conn.send_avail && conn.pending_bytes > 0)
 		{
 			size_t length_to_end = conn.data.size() - conn.head;
 			ssize_t partial_write_bytes = ::send(conn.fd, &conn.data[conn.head], std::min(length_to_end, conn.pending_bytes), MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -236,19 +247,18 @@ class epoll_server
 			{
 				conn.head = (conn.head + static_cast<size_t>(partial_write_bytes)) % conn.data.size();
 				conn.pending_bytes -= static_cast<size_t>(partial_write_bytes);
-			}
-			else if (error_is_would_block(errno))
-			{
-				break;
+				progress_was_made = true;
 			}
 			else
 			{
-				std::perror("Failed during a send to client");
-				conn.close_file = true;
-				conn.pending_bytes = 0;
-				return false;
+				if (!error_is_would_block(errno))
+				{
+					std::perror("Failed during a send to client");
+					conn.close_file = true;
+					conn.pending_bytes = 0;
+				}
+				conn.send_avail = false;
 			}
-
 		}
 
 		if (conn.pending_bytes == 0)
@@ -257,7 +267,7 @@ class epoll_server
 			conn.tail = 0;
 		}
 
-		return true;
+		return progress_was_made;
 	}
 
 public:
@@ -271,6 +281,7 @@ public:
 			return false;
 		}
 
+		// TODO: Consider EPOLLET for this as well
 		epoll_event add_server;
 		add_server.events = EPOLLIN;
 		add_server.data.u64 = MAX_CONNECTIONS;
@@ -305,15 +316,14 @@ public:
 			{
 				connection &conn = _connections[event.data.u64];
 
-				if (event.events & EPOLLIN)
-				{
-					recv_loop_nonblock(conn);
-				}
+				// Set all states before deciding on actions
+				if (event.events & EPOLLIN)  conn.recv_pending = true;
+				if (event.events & EPOLLOUT) conn.send_avail = true;
 
-				if (event.events & EPOLLOUT)
-				{
-					send_loop_nonblock(conn);
-				}
+				// A single event could span multiple buffers worth of requests
+				// and status may have been set by previous events so loop while
+				// progress can be made without blocking
+				while (send_loop_nonblock(conn) || recv_loop_nonblock(conn));
 
 				if (conn.pending_bytes == 0 && conn.close_file)
 				{
