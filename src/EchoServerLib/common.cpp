@@ -1,4 +1,5 @@
 #include "EchoServer/common.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/socket.h>
@@ -55,9 +56,10 @@ namespace EchoServer
 		return true;
 	}
 
-	int open_socket(sockaddr_config &config)
+	int open_socket(sockaddr_config &config, bool is_nonblock)
 	{
-		int fd = ::socket(config.socket_domain, SOCK_STREAM, 0);
+		int fd = ::socket(config.socket_domain,
+					SOCK_STREAM | (is_nonblock ? SOCK_NONBLOCK : 0), 0);
 		if (fd == -1)
 		{
 			std::perror("Could not create socket from config");
@@ -97,5 +99,17 @@ namespace EchoServer
 		}
 
 		return true;
+	}
+
+	int connect_socket_result(int fd, sockaddr_config &config)
+	{
+		int result = ::connect(fd, reinterpret_cast<sockaddr *>(&config.server_address),
+								   config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+		if (result == -1)
+		{
+			return -errno;
+		}
+
+		return result;
 	}
 }

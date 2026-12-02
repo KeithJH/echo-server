@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <span>
 #include <stop_token>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
@@ -115,6 +116,7 @@ class basic_client
 		do
 		{
 			if (!echo_and_validate(socketFd, message_span)) return false;
+			_num_completed_requests.fetch_add(1);
 		}
 		while (keepAlive && !stoken.stop_requested());
 
@@ -127,7 +129,6 @@ class basic_client
 		while (!stoken.stop_requested())
 		{
 			test_server_response(stoken, true);
-			_num_completed_requests.fetch_add(1);
 		}
 	}
 
@@ -136,7 +137,6 @@ class basic_client
 		while (!stoken.stop_requested())
 		{
 			test_server_response(stoken, false);
-			_num_completed_requests.fetch_add(1);
 		}
 	}
 
@@ -166,10 +166,278 @@ public:
 		}
 	}
 
+	void run_iteration(int timeout_ms)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+	}
+
 	void clear_num_completed_requests() { _num_completed_requests.store(0); }
 	int exchange_num_completed_requests(int new_value) { return _num_completed_requests.exchange(new_value); }
 	size_t get_num_short_requests() { return _short_requests.size(); }
 	size_t get_num_long_requests() { return _long_requests.size(); }
+};
+
+class epoll_client
+{
+	EchoServer::sockaddr_config _socket_config;
+	size_t _num_bytes_to_send;
+
+	size_t _num_short_requests {0};
+	size_t _num_long_requests {0};
+	int _num_completed_requests {0};
+
+	static constexpr int MAX_EPOLL_EVENTS = 100;
+	int _epoll_fd;
+
+	struct connection
+	{
+		bool in_use;
+		bool is_connected {false};
+		bool close_file;
+		bool recv_pending;
+		bool send_avail;
+		bool keep_alive;
+		int fd;
+		size_t sent_bytes {0};
+		size_t recvd_bytes {0};
+
+		void prepare_for_reuse(int new_fd, bool new_is_connected, bool new_keep_alive)
+		{
+			fd = new_fd;
+			keep_alive = new_keep_alive;
+			is_connected = new_is_connected;
+
+			in_use = true;
+			close_file = false;
+			recv_pending = false;
+			send_avail = false;
+			sent_bytes = 0;
+			recvd_bytes = 0;
+		}
+	};
+	std::vector<connection> _connections;
+
+	bool handle_connect_stage(connection &conn)
+	{
+		if (!conn.is_connected)
+		{
+			int connect_result;
+			socklen_t result_len = sizeof(connect_result);
+			if (getsockopt(conn.fd, SOL_SOCKET, SO_ERROR, &connect_result, &result_len) < 0)
+			{
+				std::perror("Could not verify socket connection status");
+				::close(conn.fd);
+			}
+
+			if (connect_result < 0)
+			{
+				std::perror("Socket in error state while connecting");
+			}
+
+			conn.is_connected = connect_result == 0;
+		}
+
+		return conn.is_connected;
+	}
+
+	void send_stage(connection &conn)
+	{
+		while (!conn.close_file && conn.send_avail && conn.sent_bytes < _num_bytes_to_send)
+		{
+			ssize_t partial_write_bytes = ::send(conn.fd, &message[conn.sent_bytes], _num_bytes_to_send - conn.sent_bytes, MSG_NOSIGNAL | MSG_DONTWAIT);
+			if (partial_write_bytes >= 0)
+			{
+				conn.sent_bytes += static_cast<size_t>(partial_write_bytes);
+			}
+			else
+			{
+				if (!EchoServer::error_is_would_block(errno))
+				{
+					std::perror("Failed during a send to client");
+					conn.close_file = true;
+				}
+				conn.send_avail = false;
+			}
+		}
+	}
+
+	void recv_stage(connection &conn)
+	{
+		while (!conn.close_file && conn.recv_pending && conn.recvd_bytes < _num_bytes_to_send)
+		{
+			message_buffer buffer;
+			ssize_t partial_read_bytes = ::recv(conn.fd, &buffer[0], buffer.size(), MSG_DONTWAIT);
+
+			// Read more data
+			if (partial_read_bytes > 0)
+			{
+				for (size_t j = 0; j < static_cast<size_t>(partial_read_bytes); j++)
+				{
+					unsigned char expected_value = static_cast<unsigned char>((conn.recvd_bytes + j) % 256);
+					if (buffer[j] != std::byte {expected_value})
+					{
+						std::fputs("Something was wrong with the contents of the message echo'd back!\n", stderr);
+						conn.close_file = true;
+					}
+				}
+
+				conn.recvd_bytes += static_cast<size_t>(partial_read_bytes);
+				if (conn.recvd_bytes >= _num_bytes_to_send)
+				{
+					if (conn.keep_alive)
+					{
+						conn.sent_bytes = 0;
+						conn.recvd_bytes = 0;
+						send_stage(conn);
+					}
+					else
+					{
+						conn.close_file = true;
+					}
+					_num_completed_requests++;
+				}
+			}
+			// EOF
+			else if (partial_read_bytes == 0)
+			{
+				// We shouldn't really hit this as we will be the one closing
+				// the connection, not the server
+				conn.recv_pending = false;
+			}
+			// Failure
+			else
+			{
+				conn.recv_pending = false;
+
+				// Actual failure vs recv would block
+				if (!EchoServer::error_is_would_block(errno))
+				{
+					std::perror("Failed to recv from client");
+					conn.close_file = true;
+				}
+			}
+		}
+	}
+
+	void add_request(size_t connection_index, bool keep_alive)
+	{
+		int socket_fd = EchoServer::open_socket(_socket_config, true);
+		if (socket_fd == -1) return;
+
+		// TODO: Even connecting on a nonblocking socket causes the program to slow...
+		int connect_result = EchoServer::connect_socket_result(socket_fd, _socket_config);
+		if (connect_result < 0 && connect_result != -EINPROGRESS)
+		{
+			std::perror("Could not connect to socket");
+			return;
+		}
+
+		epoll_event add_connection;
+		add_connection.events = EPOLLIN | EPOLLOUT | EPOLLET;
+		add_connection.data.u64 = connection_index;
+		if (epoll_ctl(_epoll_fd, EPOLL_CTL_ADD, socket_fd, &add_connection) == -1)
+		{
+			std::perror("Failed to add a new connection to epoll");
+			return;
+		}
+
+		_connections[connection_index].prepare_for_reuse(socket_fd, connect_result == 0, keep_alive);
+
+		if (keep_alive)
+			_num_long_requests++;
+		else
+			_num_short_requests++;
+	}
+
+public:
+	epoll_client (EchoServer::sockaddr_config socket_config, size_t num_bytes_to_send) : _socket_config(socket_config), _num_bytes_to_send(num_bytes_to_send) { }
+
+	void add_long_request()
+	{
+		_connections.emplace_back();
+		add_request(_connections.size() - 1, true);
+	}
+
+	void add_short_request()
+	{
+		_connections.emplace_back();
+		add_request(_connections.size() - 1, false);
+	}
+
+	void initialize(size_t num_long_requests, size_t num_short_requests)
+	{
+		_epoll_fd = epoll_create1(0);
+		if (_epoll_fd == -1)
+		{
+			std::perror("Failed to create epoll fd");
+			return;
+		}
+
+		_connections.reserve(num_long_requests + num_short_requests);
+		for (size_t i = 0; i < num_long_requests; i++)
+		{
+			add_long_request();
+		}
+
+		for (size_t i = 0; i < num_short_requests; i++)
+		{
+			add_short_request();
+		}
+	}
+
+	void run_iteration(int timeout_ms)
+	{
+		std::array<epoll_event, MAX_EPOLL_EVENTS> events;
+
+		int num_events = epoll_wait(_epoll_fd, &events[0], events.size(), timeout_ms);
+		if (num_events < 0)
+		{
+			std::perror("Failed to wait on epoll");
+			return;
+		}
+
+		for (size_t i = 0; i < static_cast<size_t>(num_events); i++)
+		{
+			auto &event = events[i];
+			connection &conn = _connections[event.data.u64];
+
+			// Check for connect
+			if (!handle_connect_stage(conn))
+				continue;
+
+			// Set all states before deciding on actions
+			if (event.events & EPOLLIN)  conn.recv_pending = true;
+			if (event.events & EPOLLOUT) conn.send_avail = true;
+
+			send_stage(conn);
+			recv_stage(conn);
+
+			if (conn.close_file)
+			{
+				::close(conn.fd);
+				conn.in_use = false;
+
+				if (conn.keep_alive)
+					_num_long_requests--;
+				else
+					_num_short_requests--;
+
+				add_request(event.data.u64, conn.keep_alive);
+			}
+		}
+	}
+
+	void clear_num_completed_requests() { _num_completed_requests = 0; }
+	int exchange_num_completed_requests(int new_value)
+	{
+		int old_value = _num_completed_requests;
+		_num_completed_requests = new_value;
+
+		return old_value;
+	}
+
+	size_t get_num_short_requests() { return _num_short_requests; }
+	size_t get_num_long_requests() { return _num_long_requests; }
 };
 
 int main(int argc, char **argv)
@@ -194,28 +462,36 @@ int main(int argc, char **argv)
 
 
 	// Initial workers
-	basic_client client { socket_config, num_bytes_to_send };
-	client.initialize(1, 16);
+	epoll_client client { socket_config, num_bytes_to_send };
+	client.initialize(0, 16);
 
 	auto time_begin = std::chrono::steady_clock::now();
 	client.clear_num_completed_requests();
 
+	constexpr int status_freq_ms = 2000;
 	while (true)
 	{
 		::printf("%zu Long Requests, %zu Short Requests\n", client.get_num_long_requests(), client.get_num_short_requests());
-		for (int i = 0; i < 15; i++)
+
+		int timeout_ms = status_freq_ms;
+		for (int i = 0; i < 15;)
 		{
-			using namespace std::literals;
-			std::this_thread::sleep_for(2000ms);
+			client.run_iteration(timeout_ms);
 
-			int number_of_runs = client.exchange_num_completed_requests(0);
 			auto time_end = std::chrono::steady_clock::now();
+			auto time_diff = std::chrono::duration_cast<std::chrono::duration<int, std::milli>>(time_end - time_begin).count();
+			timeout_ms -= time_diff;
 
-			auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(time_end - time_begin).count();
-			double rps = (number_of_runs * 1000) / static_cast<double>(time_diff);
-			::printf("RPS: %f\n", rps);
+			if (time_diff >= status_freq_ms)
+			{
+				int number_of_runs = client.exchange_num_completed_requests(0);
+				double rps = (number_of_runs * 1000) / static_cast<double>(time_diff);
+				::printf("RPS: %f\n", rps);
 
-			time_begin = time_end;
+				time_begin = time_end;
+				timeout_ms = status_freq_ms;
+				i++;
+			}
 		}
 
 		//client.add_short_request();

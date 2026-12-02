@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <netinet/in.h>
 #include <string_view>
 #include <sys/un.h>
@@ -22,7 +23,18 @@ namespace EchoServer
 
 	bool parse_sockaddr_args(const std::string_view socket_domain, const std::string_view socket_arg, sockaddr_config &config);
 
-	int open_socket(sockaddr_config &config);
+	int open_socket(sockaddr_config &config, bool is_nonblock = false);
 	bool close_socket(int fd, sockaddr_config &config);
 	bool connect_socket(int fd, sockaddr_config &config);
+	int connect_socket_result(int fd, sockaddr_config &config);
+
+	static constexpr bool error_is_would_block(int err)
+	{
+#if EWOULDBLOCK == EAGAIN
+		return err == EWOULDBLOCK;
+#else
+		return err == EWOULDBLOCK || err == EAGAIN;
+#endif
+	}
+
 }
