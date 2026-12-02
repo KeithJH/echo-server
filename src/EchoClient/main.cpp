@@ -43,7 +43,7 @@ class basic_client
 	std::vector<std::jthread> _long_requests;
 	std::vector<std::jthread> _short_requests;
 
-	std::atomic<int> _num_completed_requests {0};
+	std::atomic<unsigned int> _num_completed_requests {0};
 
 	static bool recv_and_validate(int fd, const std::span<const std::byte> reference_data, std::span<std::byte> buffer)
 	{
@@ -172,7 +172,7 @@ public:
 	}
 
 	void clear_num_completed_requests() { _num_completed_requests.store(0); }
-	int exchange_num_completed_requests(int new_value) { return _num_completed_requests.exchange(new_value); }
+	unsigned int exchange_num_completed_requests(unsigned int new_value) { return _num_completed_requests.exchange(new_value); }
 	size_t get_num_short_requests() { return _short_requests.size(); }
 	size_t get_num_long_requests() { return _long_requests.size(); }
 };
@@ -184,7 +184,7 @@ class epoll_client
 
 	size_t _num_short_requests {0};
 	size_t _num_long_requests {0};
-	int _num_completed_requests {0};
+	unsigned int _num_completed_requests {0};
 
 	static constexpr int MAX_EPOLL_EVENTS = 100;
 	int _epoll_fd;
@@ -428,9 +428,9 @@ public:
 	}
 
 	void clear_num_completed_requests() { _num_completed_requests = 0; }
-	int exchange_num_completed_requests(int new_value)
+	unsigned int exchange_num_completed_requests(unsigned int new_value)
 	{
-		int old_value = _num_completed_requests;
+		auto old_value = _num_completed_requests;
 		_num_completed_requests = new_value;
 
 		return old_value;
@@ -452,7 +452,6 @@ int main(int argc, char **argv)
 	EchoServer::sockaddr_config socket_config;
 	if (!EchoServer::parse_sockaddr_args(argv[1], argv[2], socket_config)) return 2;
 
-	// TODO: Fail more gracefully with size of 0
 	size_t num_bytes_to_send = 1024;
 	if (argc > 3)
 	{
@@ -484,8 +483,8 @@ int main(int argc, char **argv)
 
 			if (time_diff >= status_freq_ms)
 			{
-				int number_of_runs = client.exchange_num_completed_requests(0);
-				double rps = (number_of_runs * 1000) / static_cast<double>(time_diff);
+				auto number_of_runs = client.exchange_num_completed_requests(0);
+				double rps = (number_of_runs * static_cast<double>(1000)) / static_cast<double>(time_diff);
 				::printf("RPS: %f\n", rps);
 
 				time_begin = time_end;
