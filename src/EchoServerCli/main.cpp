@@ -144,15 +144,6 @@ class epoll_server
 	};
 	std::array<connection, MAX_CONNECTIONS> _connections;
 
-	static constexpr bool error_is_would_block(int err)
-	{
-#if EWOULDBLOCK == EAGAIN
-		return err == EWOULDBLOCK;
-#else
-		return err == EWOULDBLOCK || err == EAGAIN;
-#endif
-	}
-
 	// TODO: start from last used index instead of always starting from zero?
 	size_t get_available_connection_index()
 	{
@@ -193,12 +184,10 @@ class epoll_server
 		return true;
 	}
 
-	bool recv_loop_nonblock(connection &conn)
+	void recv_current_buffer_nonblock(connection &conn)
 	{
-		bool progress_was_made = false;
-
-		// While we still have room in the buffer
-		while (conn.recv_pending && conn.pending_bytes < conn.data.size())
+		// While there is still room in the buffer
+		while (conn.pending_bytes < conn.data.size())
 		{
 			size_t length_to_end = conn.data.size() - conn.tail;
 			size_t bytes_to_read = conn.tail >= conn.head ? length_to_end : conn.head - conn.tail;
@@ -210,36 +199,57 @@ class epoll_server
 			{
 				conn.tail = (conn.tail + static_cast<size_t>(partial_read_bytes)) % conn.data.size();
 				conn.pending_bytes += static_cast<size_t>(partial_read_bytes);
-				progress_was_made = true;
 			}
 			// EOF
 			else if (partial_read_bytes == 0)
 			{
 				conn.close_file = true;
 				conn.recv_pending = false;
+
+				return;
 			}
 			// Failure
 			else
 			{
 				// Actual failure vs recv would block
-				if (!error_is_would_block(errno))
+				if (!EchoServer::error_is_would_block(errno))
 				{
 					std::perror("Failed to recv from client");
 					conn.close_file = true;
 				}
 				conn.recv_pending = false;
+
+				return;
 			}
 		}
-
-		return progress_was_made;
 	}
 
-	bool send_loop_nonblock(connection &conn)
+	void try_drain_recv(connection &conn)
 	{
-		bool progress_was_made = false;
+		// While there is more data to receive,
+		// which could span multiple buffers
+		while (conn.recv_pending)
+		{
+			// Recv as much as possible into current buffer
+			recv_current_buffer_nonblock(conn);
 
+			// Clear as much of the buffer as possible
+			if (conn.send_avail)
+			{
+				send_current_buffer_nonblock(conn);
+			}
+			// We will have to wait for next send_avail event
+			else
+			{
+				break;
+			}
+		}
+	}
+
+	void send_current_buffer_nonblock(connection &conn)
+	{
 		// While we still have pending bytes to send
-		while (conn.send_avail && conn.pending_bytes > 0)
+		while (conn.pending_bytes > 0)
 		{
 			size_t length_to_end = conn.data.size() - conn.head;
 			ssize_t partial_write_bytes = ::send(conn.fd, &conn.data[conn.head], std::min(length_to_end, conn.pending_bytes), MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -247,11 +257,10 @@ class epoll_server
 			{
 				conn.head = (conn.head + static_cast<size_t>(partial_write_bytes)) % conn.data.size();
 				conn.pending_bytes -= static_cast<size_t>(partial_write_bytes);
-				progress_was_made = true;
 			}
 			else
 			{
-				if (!error_is_would_block(errno))
+				if (!EchoServer::error_is_would_block(errno))
 				{
 					std::perror("Failed during a send to client");
 					conn.close_file = true;
@@ -266,8 +275,6 @@ class epoll_server
 			conn.head = 0;
 			conn.tail = 0;
 		}
-
-		return progress_was_made;
 	}
 
 public:
@@ -320,11 +327,16 @@ public:
 				if (event.events & EPOLLIN)  conn.recv_pending = true;
 				if (event.events & EPOLLOUT) conn.send_avail = true;
 
-				// A single event could span multiple buffers worth of requests
-				// and status may have been set by previous events so loop while
-				// progress can be made without blocking
-				while (send_loop_nonblock(conn) || recv_loop_nonblock(conn));
+				// recv as much data as possible,
+				// internally sending as necessary as well
+				try_drain_recv(conn);
 
+				// We've already exhausted recv,
+				// so send any remaining data we can
+				if (conn.send_avail)
+					send_current_buffer_nonblock(conn);
+
+				// We've hit EOF and written all pending bytes
 				if (conn.pending_bytes == 0 && conn.close_file)
 				{
 					conn.in_use = false;
