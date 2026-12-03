@@ -56,6 +56,24 @@ namespace EchoServer
 		return true;
 	}
 
+	bool bind_and_listen(sockaddr_config &config, int fd, int backlog)
+	{
+		if (::bind(fd, reinterpret_cast<sockaddr *>(&config.server_address),
+				config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un)) == -1)
+		{
+			std::perror("Could not bind to server socket");
+			return false;
+		}
+
+		if (::listen(fd, backlog) == -1)
+		{
+			std::perror("Could not listen on server socket");
+			return false;
+		}
+
+		return true;
+	}
+
 	int open_socket(sockaddr_config &config, bool is_nonblock)
 	{
 		int fd = ::socket(config.socket_domain,

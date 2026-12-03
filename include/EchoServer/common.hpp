@@ -23,6 +23,7 @@ namespace EchoServer
 
 	bool parse_sockaddr_args(const std::string_view socket_domain, const std::string_view socket_arg, sockaddr_config &config);
 
+	bool bind_and_listen(EchoServer::sockaddr_config &config, int fd, int backlog = 4096);
 	int open_socket(sockaddr_config &config, bool is_nonblock = false);
 	bool close_socket(int fd, sockaddr_config &config);
 	bool connect_socket(int fd, sockaddr_config &config);
