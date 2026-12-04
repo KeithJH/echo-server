@@ -3,18 +3,19 @@
 #include <cerrno>
 #include <netinet/in.h>
 #include <string_view>
+#include <sys/socket.h>
 #include <sys/un.h>
 
 namespace EchoServer
 {
 	union sockaddr_union
 	{
+		sa_family_t socket_domain;
 		sockaddr_in inet_server_address;
 		sockaddr_un unix_server_address;
 	};
 	struct sockaddr_config
 	{
-		int socket_domain;
 		sockaddr_union server_address;
 	};
 

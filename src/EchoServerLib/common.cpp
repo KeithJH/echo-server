@@ -11,7 +11,6 @@ namespace EchoServer
 	{
 		unsigned short port = static_cast<unsigned short>(std::atoi(arg.begin()));
 
-		config.socket_domain = AF_INET;
 		config.server_address.inet_server_address.sin_family = AF_INET;
 		config.server_address.inet_server_address.sin_port = htons(port);
 		config.server_address.inet_server_address.sin_addr.s_addr = INADDR_ANY;
@@ -21,7 +20,6 @@ namespace EchoServer
 
 	void arg_to_unix_config(const std::string_view arg, sockaddr_config &config)
 	{
-		config.socket_domain = AF_UNIX;
 		config.server_address.unix_server_address.sun_family = AF_UNIX;
 
 		strcpy(config.server_address.unix_server_address.sun_path, arg.begin());
@@ -59,7 +57,7 @@ namespace EchoServer
 	bool bind_and_listen(sockaddr_config &config, int fd, int backlog)
 	{
 		if (::bind(fd, reinterpret_cast<sockaddr *>(&config.server_address),
-				config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un)) == -1)
+				config.server_address.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un)) == -1)
 		{
 			std::perror("Could not bind to server socket");
 			return false;
@@ -76,7 +74,7 @@ namespace EchoServer
 
 	int open_socket(sockaddr_config &config, bool is_nonblock)
 	{
-		int fd = ::socket(config.socket_domain,
+		int fd = ::socket(config.server_address.socket_domain,
 					SOCK_STREAM | (is_nonblock ? SOCK_NONBLOCK : 0), 0);
 		if (fd == -1)
 		{
@@ -98,7 +96,7 @@ namespace EchoServer
 			std::puts("Server socket closed\n");
 		}
 
-		if (config.socket_domain == AF_UNIX)
+		if (config.server_address.socket_domain == AF_UNIX)
 		{
 			::unlink(config.server_address.unix_server_address.sun_path);
 		}
@@ -109,7 +107,7 @@ namespace EchoServer
 	bool connect_socket(int fd, sockaddr_config &config)
 	{
 		int result = ::connect(fd, reinterpret_cast<sockaddr *>(&config.server_address),
-								   config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+								   config.server_address.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
 		if (result == -1)
 		{
 			std::perror("Could not connect to socket");
@@ -122,7 +120,7 @@ namespace EchoServer
 	int connect_socket_result(int fd, sockaddr_config &config)
 	{
 		int result = ::connect(fd, reinterpret_cast<sockaddr *>(&config.server_address),
-								   config.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
+								   config.server_address.socket_domain == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_un));
 		if (result == -1)
 		{
 			return -errno;
