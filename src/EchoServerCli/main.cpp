@@ -1,71 +1,63 @@
-#include <EchoServer/Logger.hpp>
-#include <EchoServer/SocketClient.hpp>
-#include <EchoServer/SocketServer.hpp>
-#include <csignal>
+#include "EchoServer/common.hpp"
+#include "EchoServer/epoll_server.hpp"
+#include "EchoServer/basic_server.hpp"
+#include <atomic>
 #include <cstdio>
-#include <filesystem>
-#include <memory>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
+#include <signal.h>
 
-class ConsoleLogger : public EchoServer::Logger
+void print_usage()
 {
-	public:
-	void PrintInfo(const char *info) override { std::fputs(info, stdout); }
-	void PrintError(const char *error) override { std::fputs(error, stderr); }
-};
-
-static std::shared_ptr<ConsoleLogger> logger = std::make_shared<ConsoleLogger>();
-static std::stop_source stopSource{};
-
-static void signalHandler([[maybe_unused]] int signal)
-{
-	stopSource.request_stop();
-	logger->PrintInfo("Program signaled to stop. Will continue until current iteration completes.\n");
+	std::puts("Usage: echo-server <socket_type> <argument>\n");
+	std::puts("echo-server inet <port>\n");
+	std::puts("echo-server unix <path>\n");
 }
 
-static std::unique_ptr<EchoServer::SocketServer> CreateServerFromArgs(char **argv)
+std::atomic<bool> keep_running = true;
+void signal_handler([[maybe_unused]] int signal)
 {
-	switch (argv[1][0])
+	keep_running = false;
+	std::puts("Interrupt received. Program will finish after next client close.\n");
+}
+
+bool register_signal_handler()
+{
+	struct sigaction signal_action {};
+	signal_action.sa_handler = signal_handler;
+	if (sigaction(SIGINT, &signal_action, NULL) == -1)
 	{
-	case 'i':
-	case 'I':
-		return std::make_unique<EchoServer::InetSocketServer>(logger, stopSource.get_token(), INADDR_ANY, atoi(&argv[2][0]));
-
-	case 'u':
-	case 'U':
-		return std::make_unique<EchoServer::UnixSocketServer>(logger, stopSource.get_token(), std::filesystem::path{&argv[2][0]});
-		break;
-
-	default:
-		logger->PrintError("Unknown socket type\n");
-		return nullptr;
+		std::perror("Could not register signal handler");
+		return false;
 	}
+
+	return true;
 }
 
 int main(int argc, char **argv)
 {
 	if (argc < 3)
 	{
-		logger->PrintError("Usage: echo-server <socket_type> <argument>\n");
-		logger->PrintError("echo-server inet <port>\n");
-		logger->PrintError("echo-server unix <path>\n");
+		print_usage();
 		return 1;
 	}
 
-	std::unique_ptr<EchoServer::SocketServer> server = CreateServerFromArgs(argv);
+	EchoServer::sockaddr_config socket_config;
+	if (!EchoServer::parse_sockaddr_args(argv[1], argv[2], socket_config)) return 2;
 
-	if (!server || !server->Initialize())
-		return 1;
+	int socket_fd = EchoServer::open_socket(socket_config);
+	if (socket_fd == -1) return 3;
 
-	signal(SIGINT, signalHandler);
-	while (!stopSource.stop_requested())
+	if (!EchoServer::bind_and_listen(socket_config, socket_fd)) return 4;
+
+	EchoServer::epoll_server server {socket_fd};
+	if (!server.initialize()) return 5;
+
+	if (!register_signal_handler()) return 6;
+
+	while (keep_running)
 	{
-		if (!server->LoopIteration())
-			return 1;
+		server.iteration();
 	}
 
+	EchoServer::close_socket(socket_fd, socket_config);
 	return 0;
 }

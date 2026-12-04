@@ -37,12 +37,10 @@ export default async function () {
     socket.destroy();
   });
 
-  let readSize = 0;
   socket.on('data', (data) => {
-    readSize += data.length;
     //console.log('Received:', new TextDecoder().decode(data));
 
-    if (readSize == payloadLength)
+    if (socket.bytes_read >= payloadLength)
       socket.destroy();
   });
 
@@ -53,5 +51,5 @@ export default async function () {
   await socket.write(payload);
 
   await closed;
-  check(readSize, { 'Verify data length': (readSize) => readSize == payloadLength });
+  check(socket.bytes_read, { 'Verify data length': (readSize) => readSize == payloadLength });
 }
