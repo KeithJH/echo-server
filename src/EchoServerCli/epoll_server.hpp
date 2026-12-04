@@ -2,17 +2,15 @@
 #include <array>
 #include <cstddef>
 
-// TODO: better place for these
-constexpr size_t BUFFER_SIZE = 1024 * 2;
-typedef std::array<std::byte, BUFFER_SIZE> buffer;
-
 class epoll_server
 {
+	// TODO: consider using template parameters?
 	static constexpr int MAX_EPOLL_EVENTS = 100;
-	int _listen_fd;
-	int _epoll_fd;
-
 	static constexpr size_t MAX_CONNECTIONS = 50;
+
+	static constexpr size_t BUFFER_SIZE = 1024 * 2;
+	typedef std::array<std::byte, BUFFER_SIZE> buffer;
+
 	struct connection
 	{
 		bool in_use {false};
@@ -27,6 +25,13 @@ class epoll_server
 
 		void prepare_for_reuse(int new_fd);
 	};
+
+	int _listen_fd;
+	int _epoll_fd;
+
+	// NOTE: no members currently allocate memory dynamically, so if
+	// `epoll_server` is created on the stack pay attention to the
+	// size created by MAX_CONNECTIONS * BUFFER_SIZE
 	std::array<connection, MAX_CONNECTIONS> _connections;
 
 	size_t get_available_connection_index();
