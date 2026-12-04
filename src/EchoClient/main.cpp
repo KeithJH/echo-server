@@ -110,12 +110,20 @@ class basic_client
 		int socketFd = EchoServer::open_socket(_socket_config);
 		if (socketFd == -1) return false;
 
-		if (!EchoServer::connect_socket(socketFd, _socket_config)) return false;
+		if (!EchoServer::connect_socket(socketFd, _socket_config))
+		{
+			::close(socketFd);
+			return false;
+		}
 
 		auto message_span = std::span {message.data(), _num_bytes_to_send};
 		do
 		{
-			if (!echo_and_validate(socketFd, message_span)) return false;
+			if (!echo_and_validate(socketFd, message_span))
+			{
+				::close(socketFd);
+				return false;
+			}
 			_num_completed_requests.fetch_add(1);
 		}
 		while (keepAlive && !stoken.stop_requested());
@@ -191,7 +199,6 @@ class epoll_client
 
 	struct connection
 	{
-		bool in_use;
 		bool is_connected {false};
 		bool close_file;
 		bool recv_pending;
@@ -207,7 +214,6 @@ class epoll_client
 			keep_alive = new_keep_alive;
 			is_connected = new_is_connected;
 
-			in_use = true;
 			close_file = false;
 			recv_pending = false;
 			send_avail = false;
@@ -415,7 +421,6 @@ public:
 			if (conn.close_file)
 			{
 				::close(conn.fd);
-				conn.in_use = false;
 
 				if (conn.keep_alive)
 					_num_long_requests--;
