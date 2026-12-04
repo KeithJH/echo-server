@@ -1,6 +1,8 @@
-#include "basic_client.hpp"
+#include "EchoServer/basic_client.hpp"
 #include <functional>
 
+namespace EchoServer
+{
 bool basic_client::recv_and_validate(int fd, const std::span<const std::byte> reference_data, std::span<std::byte> buffer)
 {
 	size_t readBytes = 0;
@@ -138,3 +140,4 @@ void basic_client::clear_num_completed_requests() { _num_completed_requests.stor
 unsigned int basic_client::exchange_num_completed_requests(unsigned int new_value) { return _num_completed_requests.exchange(new_value); }
 size_t basic_client::get_num_short_requests() { return _short_requests.size(); }
 size_t basic_client::get_num_long_requests() { return _long_requests.size(); }
+}

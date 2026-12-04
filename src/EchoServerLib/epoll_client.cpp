@@ -1,8 +1,10 @@
-#include "epoll_client.hpp"
+#include "EchoServer/epoll_client.hpp"
 #include <cstdio>
 #include <sys/epoll.h>
 #include <unistd.h>
 
+namespace EchoServer
+{
 bool epoll_client::handle_connect_stage(connection &conn)
 {
 	if (!conn.is_connected)
@@ -222,3 +224,4 @@ unsigned int epoll_client::exchange_num_completed_requests(unsigned int new_valu
 
 size_t epoll_client::get_num_short_requests() { return _num_short_requests; }
 size_t epoll_client::get_num_long_requests() { return _num_long_requests; }
+}

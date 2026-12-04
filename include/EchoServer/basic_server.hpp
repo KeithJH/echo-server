@@ -1,5 +1,7 @@
 #pragma once
 
+namespace EchoServer
+{
 class basic_server
 {
 	int _socket_fd;
@@ -9,3 +11,4 @@ public:
 	bool initialize();
 	bool iteration();
 };
+}

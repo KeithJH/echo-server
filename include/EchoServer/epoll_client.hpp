@@ -2,6 +2,8 @@
 #include "EchoServer/common.hpp"
 #include <span>
 #include <vector>
+namespace EchoServer
+{
 class epoll_client
 {
 	static constexpr size_t MAX_MESSAGE_SIZE = 1024 << 4;
@@ -64,3 +66,4 @@ public:
 	size_t get_num_short_requests();
 	size_t get_num_long_requests();
 };
+}

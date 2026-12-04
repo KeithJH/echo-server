@@ -1,4 +1,4 @@
-#include "basic_server.hpp"
+#include "EchoServer/basic_server.hpp"
 #include <cstdio>
 #include <span>
 #include <sys/socket.h>
@@ -8,6 +8,8 @@
 constexpr size_t BUFFER_SIZE = 1024 * 2;
 typedef std::array<std::byte, BUFFER_SIZE> buffer;
 
+namespace EchoServer
+{
 static bool send_buffer(int fd, const std::span<const std::byte> &data)
 {
 	size_t written_bytes{0};
@@ -64,4 +66,5 @@ bool basic_server::iteration()
 
 	::close(client_fd);
 	return true;
+}
 }

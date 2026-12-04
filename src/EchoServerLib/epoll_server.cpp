@@ -1,4 +1,4 @@
-#include "epoll_server.hpp"
+#include "EchoServer/epoll_server.hpp"
 #include "EchoServer/common.hpp"
 #include <cerrno>
 #include <cstdio>
@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+namespace EchoServer
+{
 void epoll_server::connection::prepare_for_reuse(int new_fd)
 {
 	fd = new_fd;
@@ -223,4 +225,5 @@ bool epoll_server::iteration()
 	}
 
 	return true;
+}
 }

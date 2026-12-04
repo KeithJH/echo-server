@@ -5,6 +5,7 @@
 #include <thread>
 #include <vector>
 
+namespace EchoServer {
 class basic_client
 {
 	static constexpr size_t MAX_MESSAGE_SIZE = 1024 << 4;
@@ -40,4 +41,4 @@ public:
 	unsigned int exchange_num_completed_requests(unsigned int new_value);
 	size_t get_num_short_requests();
 	size_t get_num_long_requests();
-};
+};}

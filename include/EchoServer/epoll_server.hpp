@@ -2,6 +2,8 @@
 #include <array>
 #include <cstddef>
 
+namespace EchoServer
+{
 class epoll_server
 {
 	// TODO: consider using template parameters?
@@ -48,4 +50,4 @@ public:
 	bool initialize();
 	bool iteration();
 };
-
+}

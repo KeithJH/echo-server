@@ -1,6 +1,6 @@
 #include "EchoServer/common.hpp"
-#include "basic_client.hpp"
-#include "epoll_client.hpp"
+#include "EchoServer/basic_client.hpp"
+#include "EchoServer/epoll_client.hpp"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -50,7 +50,7 @@ int main(int argc, char **argv)
 	std::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
 
 	// Initial workers
-	basic_client client { socket_config, std::span { &generated_message[0], num_bytes_to_send } };
+	EchoServer::basic_client client { socket_config, std::span { &generated_message[0], num_bytes_to_send } };
 	client.initialize(0, 16);
 
 	auto time_begin = std::chrono::steady_clock::now();
