@@ -72,6 +72,9 @@ void epoll_client::recv_stage(connection &conn)
 			conn.recvd_bytes += static_cast<size_t>(partial_read_bytes);
 			if (conn.recvd_bytes >= _message.size())
 			{
+				if (!conn.close_file)
+					_num_completed_requests++;
+
 				if (conn.keep_alive)
 				{
 					conn.sent_bytes = 0;
@@ -82,7 +85,6 @@ void epoll_client::recv_stage(connection &conn)
 				{
 					conn.close_file = true;
 				}
-				_num_completed_requests++;
 			}
 		}
 		// EOF
