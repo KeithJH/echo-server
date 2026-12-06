@@ -3,6 +3,7 @@
 #include "EchoServer/epoll_client.hpp"
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,26 @@ void print_usage()
 	std::puts("Usage: echo-client <socket_type> <argument> [send_message_size]\n");
 	std::puts("echo-client inet <port>\n");
 	std::puts("echo-client unix <path>\n");
+}
+
+std::atomic<bool> keep_running = true;
+void signal_handler([[maybe_unused]] int signal)
+{
+	keep_running = false;
+	std::puts("Interrupt received. Program will finish after current iteration.\n");
+}
+
+bool register_signal_handler()
+{
+	struct sigaction signal_action {};
+	signal_action.sa_handler = signal_handler;
+	if (sigaction(SIGINT, &signal_action, NULL) == -1)
+	{
+		std::perror("Could not register signal handler");
+		return false;
+	}
+
+	return true;
 }
 
 int main(int argc, char **argv)
@@ -56,13 +77,15 @@ int main(int argc, char **argv)
 	auto time_begin = std::chrono::steady_clock::now();
 	client.clear_num_completed_requests();
 
-	constexpr int status_freq_ms = 2000;
-	while (true)
+	register_signal_handler();
+	while (keep_running)
 	{
 		::printf("%zu Long Requests, %zu Short Requests\n", client.get_num_long_requests(), client.get_num_short_requests());
 
+		constexpr int status_freq_ms = 2000;
 		int timeout_ms = status_freq_ms;
-		for (int i = 0; i < 15;)
+
+		for (int i = 0; i < 15 && keep_running;)
 		{
 			client.run_iteration(timeout_ms);
 
