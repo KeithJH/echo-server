@@ -8,13 +8,13 @@ clients with work distributed over a number of worker threads, though the
 number of clients can be larger than the number of worker threads.
 
 ## Dependencies
-Currently does not use any third-party libraries and is a self-contained build.
+Requires the io_uring library [`liburing`](https://github.com/axboe/liburing).
 
-Building requires `cmake`, a supported build system (like `make` or `ninja`), and a c++ compiler (like `g++` or `clang++`).
+Building also requires `cmake`, a supported build system (like `make` or `ninja`), and a c++ compiler (like `g++` or `clang++`).
 ```
-# pacman -S cmake make gcc
-# dnf install cmake make g++
-# apt install cmake make g++
+# pacman -S cmake make gcc liburing
+# dnf install cmake make g++ liburing-devel
+# apt install cmake make g++ liburing-dev
 ```
 
 ## Building
