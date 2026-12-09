@@ -1,6 +1,7 @@
 #include "EchoServer/common.hpp"
 #include "EchoServer/epoll_server.hpp"
 #include "EchoServer/basic_server.hpp"
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -57,7 +58,10 @@ class uring_server
 	{
 		bool in_use {false};
 		bool close_file {false};
+		bool recv_inflight {false};
 		int fd;
+		size_t head {0};
+		size_t tail {0};
 		size_t pending_bytes {0};
 		buffer data;
 
@@ -67,6 +71,9 @@ class uring_server
 
 			in_use  = true;
 			close_file = false;
+			recv_inflight = true;
+			head = 0;
+			tail = head;
 			pending_bytes = 0;
 			// leave data untouched
 		}
@@ -117,10 +124,14 @@ class uring_server
 			return false;
 		}
 
-		io_uring_prep_recv(read_sqe, conn.fd, &conn.data[0], conn.data.size(), 0);
+		size_t length_to_end = conn.data.size() - conn.tail;
+		size_t bytes_to_read = conn.tail >= conn.head ? length_to_end : conn.head - conn.tail;
+
+		io_uring_prep_recv(read_sqe, conn.fd, &conn.data[conn.tail], bytes_to_read, 0);
 		io_uring_sqe_set_data64(read_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::RECV, connection_index }));
 		read_sqe->flags |= IOSQE_FIXED_FILE;
 
+		conn.recv_inflight = true;
 		return true;
 	}
 
@@ -135,7 +146,9 @@ class uring_server
 			return false;
 		}
 
-		io_uring_prep_send(send_sqe, conn.fd, &conn.data[0], conn.pending_bytes, 0);
+		size_t length_to_end = conn.data.size() - conn.head;
+
+		io_uring_prep_send(send_sqe, conn.fd, &conn.data[conn.head], std::min(length_to_end, conn.pending_bytes), 0);
 		io_uring_sqe_set_data64(send_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::SEND, connection_index }));
 		send_sqe->flags |= IOSQE_FIXED_FILE;
 
@@ -187,7 +200,8 @@ class uring_server
 		{
 			prep_send(connection_index);
 		}
-		else
+
+		if (!conn.recv_inflight)
 		{
 			prep_recv(connection_index);
 		}
@@ -203,6 +217,8 @@ class uring_server
 	bool handle_recv_completion(io_uring_cqe *cqe, unsigned int connection_index)
 	{
 		connection &conn = _connections[connection_index];
+		conn.recv_inflight = false;
+
 		int bytes_read = cqe->res;
 
 		// Error
@@ -226,6 +242,10 @@ class uring_server
 		{
 			conn.pending_bytes += static_cast<size_t>(bytes_read);
 			prep_send(connection_index);
+			if (conn.pending_bytes < conn.data.size())
+			{
+				prep_recv(connection_index);
+			}
 		}
 
 		return true;
