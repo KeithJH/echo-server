@@ -1,5 +1,6 @@
 #include "EchoServer/basic_client.hpp"
 #include <functional>
+#include <unistd.h>
 
 namespace EchoServer
 {

@@ -1,6 +1,7 @@
 #include "EchoServer/common.hpp"
-#include "EchoServer/epoll_server.hpp"
 #include "EchoServer/basic_server.hpp"
+#include "EchoServer/epoll_server.hpp"
+#include "EchoServer/uring_server.hpp"
 #include <atomic>
 #include <cstdio>
 #include <signal.h>
@@ -48,7 +49,7 @@ int main(int argc, char **argv)
 
 	if (!EchoServer::bind_and_listen(socket_config, socket_fd)) return 4;
 
-	EchoServer::epoll_server server {socket_fd};
+	EchoServer::uring_server server {socket_fd};
 	if (!server.initialize()) return 5;
 
 	if (!register_signal_handler()) return 6;

@@ -8,13 +8,13 @@ clients with work distributed over a number of worker threads, though the
 number of clients can be larger than the number of worker threads.
 
 ## Dependencies
-Currently does not use any third-party libraries and is a self-contained build.
+Requires the io_uring library [`liburing`](https://github.com/axboe/liburing).
 
-Building requires `cmake`, a supported build system (like `make` or `ninja`), and a c++ compiler (like `g++` or `clang++`).
+Building also requires `cmake`, a supported build system (like `make` or `ninja`), and a c++ compiler (like `g++` or `clang++`).
 ```
-# pacman -S cmake make gcc
-# dnf install cmake make g++
-# apt install cmake make g++
+# pacman -S cmake make gcc liburing
+# dnf install cmake make g++ liburing-devel
+# apt install cmake make g++ liburing-dev
 ```
 
 ## Building
@@ -77,57 +77,50 @@ Test project ~/source/repos/echo-server/build/release
 
 This will simply test that sockets can be initialized in both "inet" and "unix" modes.
 
+### Custom client
+A custom client is also implemented with similar parameters to the server, as
+you are able to specify either "inet" or "unix" modes. An optional third
+parameter controls the size of buffers used for sending and receiving. This
+does some validation on the payload, but the used pattern is simple enough
+that out-of-order messages may not be caught.
+```
+$ ./echo-client
+Usage: echo-client <socket_type> <argument> [send_message_size]
+
+echo-client inet <port>
+echo-client unix <path>
+
+$ ./build/debug/src/EchoClient/echo-client inet 9090
+Connecting with 'inet' on port 8080
+Message size set to 1024 (Max: 16384)
+
+16 Long Requests, 0 Short Requests
+RPS: 202760.500000
+RPS: 202792.500000
+RPS: 203038.500000
+```
+
+### `pv` and `nc`
+A helpful quick test for throughput:
+```
+$ pv /dev/zero | nc -N localhost 9090 > /dev/null
+2.00GiB 0:00:02 [1.00GiB/s] [       <=>
+```
+
+### Test against `/dev/random`
+A quick correctness test:
+```
+$ pushd /dev/shm
+$ dd if=/dev/random of=random bs=1M count=1024
+$ nc -N localhost 8000 < random > test
+$ diff random test
+```
+
 ### k6
+
+NOTE: attempts at these scripts are essentially abandoned for the moment and don't work as expected.
+
 k6 is an open-source performance testing tool that can script virtual usage of a network application. Two scripts are provided, `k6/smoke-test.js` and `k6/stress-test.js` to more quickly test actual usage of the `echo-server` binary. They can be run with a command like:
 ```
 $ TCP_PORT=8080 TCP_HOST=localhost k6 run k6/smoke-test.js
-
-         /\      Grafana   /‾‾/
-    /\  /  \     |\  __   /  /
-   /  \/    \    | |/ /  /   ‾‾\
-  /          \   |   (  |  (‾)  |
- / __________ \  |_|\_\  \_____/
-
-
-     execution: local
-        script: k6/smoke-test.js
-        output: -
-
-     scenarios: (100.00%) 1 scenario, 3 max VUs, 1m0s max duration (incl. graceful stop):
-              * default: 3 looping VUs for 30s (gracefulStop: 30s)
-
-
-
-  █ TOTAL RESULTS
-
-    checks_total.......: 198661  3310.9794/s
-    checks_succeeded...: 100.00% 198661 out of 198661
-    checks_failed......: 0.00%   0 out of 198661
-
-    ✓ Verify data length
-
-    CUSTOM
-    tcp_reads...............: 198662 3310.996067/s
-    tcp_socket_connecting...: avg=169.7µs  min=0s       med=0s       max=1.03s p(90)=0s       p(95)=0s
-    tcp_socket_duration.....: avg=1.06µs   min=0s       med=0s       max=207ms p(90)=0s       p(95)=0s
-    tcp_socket_resolving....: avg=0s       min=0s       med=0s       max=0s    p(90)=0s       p(95)=0s
-    tcp_sockets.............: 198663 3311.012733/s
-    tcp_writes..............: 198663 3311.012733/s
-
-    EXECUTION
-    iteration_duration......: avg=318.53µs min=103.97µs med=142.91µs max=1.03s p(90)=167.69µs p(95)=178.44µs
-    iterations..............: 198662 3310.996067/s
-    vus.....................: 1      min=1         max=3
-    vus_max.................: 3      min=3         max=3
-
-    NETWORK
-    data_received...........: 56 MB  930 kB/s
-    data_sent...............: 56 MB  930 kB/s
-
-
-
-
-running (1m00.0s), 0/3 VUs, 198662 complete and 1 interrupted iterations
-default ✓ [======================================] 3 VUs  30s
-
 ```
