@@ -100,7 +100,7 @@ class uring_server
 			std::fputs("Could not create new submission queue entry for accept\n", stderr);
 			return false;
 		}
-		io_uring_prep_close(close_sqe, conn.fd);
+		io_uring_prep_close_direct(close_sqe, static_cast<unsigned int>(conn.fd));
 		io_uring_sqe_set_data64(close_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::CLOSE, connection_index }));
 
 		return true;
@@ -119,6 +119,7 @@ class uring_server
 
 		io_uring_prep_recv(read_sqe, conn.fd, &conn.data[0], conn.data.size(), 0);
 		io_uring_sqe_set_data64(read_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::RECV, connection_index }));
+		read_sqe->flags |= IOSQE_FIXED_FILE;
 
 		return true;
 	}
@@ -136,6 +137,7 @@ class uring_server
 
 		io_uring_prep_send(send_sqe, conn.fd, &conn.data[0], conn.pending_bytes, 0);
 		io_uring_sqe_set_data64(send_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::SEND, connection_index }));
+		send_sqe->flags |= IOSQE_FIXED_FILE;
 
 		return true;
 	}
@@ -242,6 +244,10 @@ class uring_server
 
 public:
 	uring_server(int listen_fd) : _listen_fd(listen_fd) {};
+	~uring_server()
+	{
+		io_uring_queue_exit(&_ring);
+	}
 
 	bool initialize()
 	{
@@ -253,13 +259,27 @@ public:
 			return false;
 		}
 
+		int register_files_result = io_uring_register_files_sparse(&_ring, MAX_CONNECTIONS + 1);
+		if (register_files_result < 0)
+		{
+			std::fprintf(stderr, "Could not register a file table for io_uring: %s\n", strerror(-register_files_result));
+			return false;
+		}
+
+		int register_ring_fd_result = io_uring_register_ring_fd(&_ring);
+		if (register_ring_fd_result < 0)
+		{
+			std::fprintf(stderr, "Could not register io_uring ring file descriptor: %s\n", strerror(-register_ring_fd_result));
+			return false;
+		}
+
 		io_uring_sqe *accept_sqe = io_uring_get_sqe(&_ring);
 		if (!accept_sqe)
 		{
 			std::fputs("Could not create new submission queue entry for accept\n", stderr);
 			return false;
 		}
-		io_uring_prep_multishot_accept(accept_sqe, _listen_fd, nullptr, nullptr, 0);
+		io_uring_prep_multishot_accept_direct(accept_sqe, _listen_fd, nullptr, nullptr, 0);
 		io_uring_sqe_set_data64(accept_sqe, std::bit_cast<__u64>(sqe_data {sqe_data::operation_type::ACCEPT, 0} ));
 
 		return true;
