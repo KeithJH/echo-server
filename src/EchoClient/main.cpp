@@ -71,8 +71,8 @@ int main(int argc, char **argv)
 	std::printf("Message size set to %zu (Max: %zu)\n\n", num_bytes_to_send, MAX_MESSAGE_SIZE);
 
 	// Initial workers
-	EchoServer::basic_client client { socket_config, std::span { &generated_message[0], num_bytes_to_send } };
-	client.initialize(0, 16);
+	EchoServer::epoll_client client { socket_config, std::span { &generated_message[0], num_bytes_to_send } };
+	client.initialize(16, 0);
 
 	auto time_begin = std::chrono::steady_clock::now();
 	client.clear_num_completed_requests();
