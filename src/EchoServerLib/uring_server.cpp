@@ -1,6 +1,7 @@
 #include "EchoServer/uring_server.hpp"
 #include <cstdio>
 #include <cstring>
+#include <errno.h>
 
 namespace EchoServer {
 void uring_server::connection::prepare_for_reuse(int new_fd)
@@ -8,10 +9,16 @@ void uring_server::connection::prepare_for_reuse(int new_fd)
 	fd = new_fd;
 
 	in_use  = true;
-	close_file = false;
-	recv_inflight = true;
+	eof = false;
+	file_closed = false;
+	head_buffer_id.reset();
+	tail_buffer_id.reset();
+}
+
+void uring_server::buffer_node::prepare_for_reuse()
+{
+	next_buffer_id.reset();
 	head = 0;
-	tail = head;
 	pending_bytes = 0;
 	// leave data untouched
 }
@@ -33,6 +40,18 @@ bool uring_server::prep_close(unsigned int connection_index)
 	connection &conn = _connections[connection_index];
 	conn.in_use = false;
 
+	// Close was already processed
+	if (conn.file_closed)
+		return true;
+
+	// TODO: Advance all at once instead of one-by-one
+	auto buffer_id = conn.head_buffer_id;
+	while (buffer_id.has_value())
+	{
+		buffer_id = _buffers[*buffer_id].next_buffer_id;
+		reuse_buffer(*buffer_id);
+	}
+
 	io_uring_sqe *close_sqe = io_uring_get_sqe(&_ring);
 	if (!close_sqe)
 	{
@@ -42,6 +61,7 @@ bool uring_server::prep_close(unsigned int connection_index)
 	io_uring_prep_close_direct(close_sqe, static_cast<unsigned int>(conn.fd));
 	io_uring_sqe_set_data64(close_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::CLOSE, connection_index }));
 
+	conn.file_closed = true;
 	return true;
 }
 
@@ -56,20 +76,24 @@ bool uring_server::prep_recv(unsigned int connection_index)
 		return false;
 	}
 
-	size_t length_to_end = conn.data.size() - conn.tail;
-	size_t bytes_to_read = conn.tail >= conn.head ? length_to_end : conn.head - conn.tail;
-
-	io_uring_prep_recv(read_sqe, conn.fd, &conn.data[conn.tail], bytes_to_read, 0);
+	io_uring_prep_recv(read_sqe, conn.fd, nullptr, BUFFER_SIZE, 0);
 	io_uring_sqe_set_data64(read_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::RECV, connection_index }));
 	read_sqe->flags |= IOSQE_FIXED_FILE;
+	read_sqe->flags |= IOSQE_BUFFER_SELECT;
+	read_sqe->buf_group = BUFFER_GID;
 
-	conn.recv_inflight = true;
 	return true;
 }
 
 bool uring_server::prep_send(unsigned int connection_index)
 {
 	connection &conn = _connections[connection_index];
+
+	if (!conn.head_buffer_id.has_value())
+	{
+		std::fputs("Cannot prepare a send request with no buffer in the queue!\n", stderr);
+		return false;
+	}
 
 	io_uring_sqe *send_sqe = io_uring_get_sqe(&_ring);
 	if (!send_sqe)
@@ -78,9 +102,10 @@ bool uring_server::prep_send(unsigned int connection_index)
 		return false;
 	}
 
-	size_t length_to_end = conn.data.size() - conn.head;
+	buffer_node &bnode = _buffers[*conn.head_buffer_id];
+	std::byte *buffer_start = &bnode.data[bnode.head];
 
-	io_uring_prep_send(send_sqe, conn.fd, &conn.data[conn.head], std::min(length_to_end, conn.pending_bytes), 0);
+	io_uring_prep_send(send_sqe, conn.fd, buffer_start, bnode.pending_bytes, 0);
 	io_uring_sqe_set_data64(send_sqe, std::bit_cast<__u64>(sqe_data { sqe_data::operation_type::SEND, connection_index }));
 	send_sqe->flags |= IOSQE_FIXED_FILE;
 
@@ -115,6 +140,16 @@ bool uring_server::handle_accept_completion(io_uring_cqe *cqe)
 	return true;
 }
 
+void uring_server::reuse_buffer(unsigned short buffer_id)
+{
+	// Add buffer back to ring
+	std::byte *buffer_start = &_buffers[buffer_id].data[0];
+
+	io_uring_buf_ring_add(_buf_ring, buffer_start, BUFFER_SIZE,
+					   buffer_id, io_uring_buf_ring_mask(BUFFER_COUNT), 0);
+	io_uring_buf_ring_advance(_buf_ring, 1);
+}
+
 bool uring_server::handle_send_completion(io_uring_cqe *cqe, unsigned int connection_index)
 {
 	connection &conn = _connections[connection_index];
@@ -127,20 +162,41 @@ bool uring_server::handle_send_completion(io_uring_cqe *cqe, unsigned int connec
 		return false;
 	}
 
-	conn.pending_bytes -= static_cast<size_t>(bytes_written);
-	if (conn.pending_bytes > 0)
+	if (!conn.head_buffer_id.has_value())
+	{
+		std::fputs("Send completed but there is no buffer?\n", stderr);
+		prep_close(connection_index);
+		return false;
+	}
+
+	buffer_node &bnode = _buffers[*conn.head_buffer_id];
+
+	bnode.head += static_cast<size_t>(bytes_written);
+	bnode.pending_bytes -= static_cast<size_t>(bytes_written);
+
+	// There's still data in the current buffer
+	if (bnode.pending_bytes > 0)
 	{
 		prep_send(connection_index);
 	}
-
-	if (!conn.recv_inflight)
+	// Current buffer was drained
+	else
 	{
-		prep_recv(connection_index);
-	}
+		// Always add the buffer back
+		reuse_buffer(*conn.head_buffer_id);
 
-	if (conn.pending_bytes == 0 && conn.close_file)
-	{
-		prep_close(connection_index);
+		// Start sending the next buffer
+		conn.head_buffer_id = bnode.next_buffer_id;
+		if (conn.head_buffer_id.has_value())
+		{
+			prep_send(connection_index);
+		}
+		// No buffers left and receive marked EOF
+		else if (conn.eof)
+		{
+			prep_close(connection_index);
+		}
+		// Waiting on another receive to restart sending
 	}
 
 	return true;
@@ -149,7 +205,6 @@ bool uring_server::handle_send_completion(io_uring_cqe *cqe, unsigned int connec
 bool uring_server::handle_recv_completion(io_uring_cqe *cqe, unsigned int connection_index)
 {
 	connection &conn = _connections[connection_index];
-	conn.recv_inflight = false;
 
 	int bytes_read = cqe->res;
 
@@ -157,14 +212,25 @@ bool uring_server::handle_recv_completion(io_uring_cqe *cqe, unsigned int connec
 	if (bytes_read < 0)
 	{
 		std::fprintf(stderr, "Error reading bytes: %s\n", strerror(-bytes_read));
-		prep_close(connection_index);
-		return false;
+		if (bytes_read == -ENOBUFS)
+		{
+			// TODO: We might be able to be smarter than just starting another receive
+			prep_recv(connection_index);
+			return false;
+		}
+		else
+		{
+			prep_close(connection_index);
+			return false;
+		}
 	}
 	// EOF
 	else if (bytes_read == 0)
 	{
-		conn.close_file = true;
-		if (conn.pending_bytes == 0)
+		conn.eof = true;
+
+		// Close the file immediately if there is no send in progress
+		if (!conn.head_buffer_id.has_value())
 		{
 			prep_close(connection_index);
 		}
@@ -172,12 +238,36 @@ bool uring_server::handle_recv_completion(io_uring_cqe *cqe, unsigned int connec
 	// (more) data was read
 	else
 	{
-		conn.pending_bytes += static_cast<size_t>(bytes_read);
-		prep_send(connection_index);
-		if (conn.pending_bytes < conn.data.size())
+		if (!(cqe->flags & IORING_CQE_F_BUFFER))
 		{
-			prep_recv(connection_index);
+			std::fputs("Encountered receive operation without buffer specified\n", stderr);
+			prep_close(connection_index);
 		}
+
+		auto buffer_id = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
+
+		buffer_node &curr_buffer = _buffers[buffer_id];
+		curr_buffer.prepare_for_reuse();
+		curr_buffer.pending_bytes = static_cast<size_t>(bytes_read);
+
+		// This is the only buffer in this connection's queue
+		if (!conn.head_buffer_id.has_value())
+		{
+			conn.head_buffer_id = buffer_id;
+			conn.tail_buffer_id = buffer_id;
+
+			// No pending buffers means no sends are in progress
+			prep_send(connection_index);
+		}
+		// Add this to the end of the queue
+		else
+		{
+			buffer_node &tail = _buffers[*conn.tail_buffer_id];
+			tail.next_buffer_id = buffer_id;
+			conn.tail_buffer_id = buffer_id;
+		}
+
+		prep_recv(connection_index);
 	}
 
 	return true;
@@ -198,6 +288,7 @@ uring_server::uring_server(int listen_fd) : _listen_fd(listen_fd) {};
 uring_server::~uring_server()
 {
 	io_uring_queue_exit(&_ring);
+	io_uring_free_buf_ring(&_ring, _buf_ring, BUFFER_COUNT, BUFFER_GID);
 }
 
 bool uring_server::initialize()
@@ -223,6 +314,22 @@ bool uring_server::initialize()
 		std::fprintf(stderr, "Could not register io_uring ring file descriptor: %s\n", strerror(-register_ring_fd_result));
 		return false;
 	}
+
+	int setup_buf_ring_result;
+	_buf_ring = io_uring_setup_buf_ring(&_ring, BUFFER_COUNT, BUFFER_GID, 0, &setup_buf_ring_result);
+	if (!_buf_ring)
+	{
+		std::fprintf(stderr, "Could not setup buffer ring for io_uring: %s\n", strerror(-setup_buf_ring_result));
+		return false;
+	}
+
+	for (unsigned short i = 0; i < BUFFER_COUNT; i++)
+	{
+		std::byte *buffer_start = &_buffers[i].data[0];
+		io_uring_buf_ring_add(_buf_ring, buffer_start, BUFFER_SIZE,
+						i, io_uring_buf_ring_mask(BUFFER_COUNT), i);
+	}
+	io_uring_buf_ring_advance(_buf_ring, BUFFER_COUNT);
 
 	io_uring_sqe *accept_sqe = io_uring_get_sqe(&_ring);
 	if (!accept_sqe)
